@@ -1,788 +1,257 @@
-
 import streamlit as st
 import pandas as pd
-import requests
+import numpy as np
+import yfinance as yf
+from datetime import datetime
 
-st.set_page_config(
-    page_title="KE AI TRADING 4.0",
-    page_icon="📈",
-    layout="wide"
-)
+st.set_page_config(page_title="KE AI TRADING 5.0", page_icon="📊", layout="wide")
 
-st.title("📈 KE AI TRADING 4.0")
-st.caption("Análise técnica de criptomoedas | Kraken")
-
-API_URL = "https://api.kraken.com/0/public/OHLC"
-
-ATIVOS = {
-    "Bitcoin (BTC)": "XBTUSD",
-    "Ethereum (ETH)": "ETHUSD"
+# Universo inicial: símbolos públicos do Yahoo Finance. OTC de corretoras não é incluído.
+ASSETS = {
+    "Criptomoedas": {
+        "Bitcoin (BTC/USD)": "BTC-USD", "Ethereum (ETH/USD)": "ETH-USD",
+        "Solana (SOL/USD)": "SOL-USD", "XRP (XRP/USD)": "XRP-USD",
+        "BNB (BNB/USD)": "BNB-USD", "Dogecoin (DOGE/USD)": "DOGE-USD",
+    },
+    "Forex": {
+        "EUR/USD": "EURUSD=X", "GBP/USD": "GBPUSD=X", "USD/JPY": "JPY=X",
+        "AUD/USD": "AUDUSD=X", "USD/CAD": "CAD=X", "USD/CHF": "CHF=X",
+    },
+    "Índices": {
+        "S&P 500": "^GSPC", "Nasdaq 100": "^NDX", "Dow Jones": "^DJI",
+        "DAX": "^GDAXI", "FTSE 100": "^FTSE",
+    },
+    "Commodities": {
+        "Ouro": "GC=F", "Prata": "SI=F", "Petróleo WTI": "CL=F",
+    },
+    "Ações": {
+        "Apple": "AAPL", "Nvidia": "NVDA", "Tesla": "TSLA",
+        "Microsoft": "MSFT", "Amazon": "AMZN", "Alphabet": "GOOGL",
+    },
 }
+INTERVALS = {"M1": ("1m", "7d"), "M5": ("5m", "60d"), "M15": ("15m", "60d")}
 
-PERIODOS = {
-    "M15": 15,
-    "H1": 60
-}
-
-
-# =====================================
-# BUSCAR DADOS
-# =====================================
-
-@st.cache_data(ttl=30)
-def buscar_dados(par, intervalo):
-
-    resposta = requests.get(
-        API_URL,
-        params={
-            "pair": par,
-            "interval": intervalo
-        },
-        timeout=20
-    )
-
-    resposta.raise_for_status()
-
-    dados = resposta.json()
-
-    if dados.get("error"):
-        raise ValueError(str(dados["error"]))
-
-    resultado = dados["result"]
-
-    chave = next(
-        k for k in resultado if k != "last"
-    )
-
-    df = pd.DataFrame(
-        resultado[chave],
-        columns=[
-            "timestamp",
-            "open",
-            "high",
-            "low",
-            "close",
-            "vwap",
-            "volume",
-            "count"
-        ]
-    )
-
-    for coluna in [
-        "open", "high", "low",
-        "close", "vwap", "volume"
-    ]:
-        df[coluna] = pd.to_numeric(
-            df[coluna],
-            errors="coerce"
-        )
-
-    df["timestamp"] = pd.to_datetime(
-        pd.to_numeric(df["timestamp"]),
-        unit="s",
-        utc=True
-    )
-
-    df = df.dropna(
-        subset=["open", "high", "low", "close", "volume"]
-    )
-
-    df = df.sort_values(
-        "timestamp"
-    ).reset_index(drop=True)
-
-    # Exclui o candle ainda em formação
-    if len(df) > 1:
-        df = df.iloc[:-1].copy()
-
-    return df.reset_index(drop=True)
-
-
-# =====================================
-# INDICADORES
-# =====================================
-
-def calcular_indicadores(df):
-
-    df = df.copy()
-
-    df["ema20"] = df["close"].ewm(
-        span=20,
-        adjust=False
-    ).mean()
-
-    df["ema50"] = df["close"].ewm(
-        span=50,
-        adjust=False
-    ).mean()
-
-    # RSI 14 - cálculo corrigido
-    delta = df["close"].diff()
-
-    ganhos = delta.clip(lower=0)
-    perdas = -delta.clip(upper=0)
-
-    media_ganhos = ganhos.ewm(
-        alpha=1/14,
-        adjust=False
-    ).mean()
-
-    media_perdas = perdas.ewm(
-        alpha=1/14,
-        adjust=False
-    ).mean()
-
-    rs = media_ganhos.div(
-        media_perdas.replace(0, float("nan"))
-    )
-
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    # Quando não há perdas, RSI = 100
-    df["rsi"] = df["rsi"].where(
-        media_perdas != 0,
-        100
-    )
-
-    # Quando não há ganhos nem perdas, RSI = 50
-    df["rsi"] = df["rsi"].where(
-        ~((media_ganhos == 0) & (media_perdas == 0)),
-        50
-    )
-
-    df["rsi"] = df["rsi"].fillna(50)
-
-    # MACD
-    ema12 = df["close"].ewm(
-        span=12,
-        adjust=False
-    ).mean()
-
-    ema26 = df["close"].ewm(
-        span=26,
-        adjust=False
-    ).mean()
-
-    df["macd"] = ema12 - ema26
-
-    df["macd_signal"] = df["macd"].ewm(
-        span=9,
-        adjust=False
-    ).mean()
-
-    df["macd_hist"] = (
-        df["macd"] - df["macd_signal"]
-    )
-
-    # ATR 14
-    fechamento_anterior = df["close"].shift(1)
-
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - fechamento_anterior).abs(),
-            (df["low"] - fechamento_anterior).abs()
-        ],
-        axis=1
-    ).max(axis=1)
-
-    df["atr"] = tr.ewm(
-        alpha=1/14,
-        adjust=False
-    ).mean()
-
-    # Volume
-    df["volume_media"] = df["volume"].rolling(
-        20
-    ).mean()
-
-    df["volume_ratio"] = (
-        df["volume"] /
-        df["volume_media"].replace(0, float("nan"))
-    )
-
+@st.cache_data(ttl=60, show_spinner=False)
+def get_data(symbol: str, interval: str, period: str):
+    df = yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=False)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.rename(columns={c: str(c).title() for c in df.columns})
+    needed = ["Open", "High", "Low", "Close"]
+    if any(c not in df.columns for c in needed):
+        return pd.DataFrame()
+    if "Volume" not in df.columns:
+        df["Volume"] = 0.0
+    df = df[needed + ["Volume"]].copy()
+    for c in needed + ["Volume"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=needed)
+    # Remove a vela mais recente, que pode ainda estar em formação.
+    if len(df) > 2:
+        df = df.iloc[:-1]
     return df
 
+def add_indicators(df):
+    d = df.copy()
+    close = d["Close"]
+    d["EMA20"] = close.ewm(span=20, adjust=False).mean()
+    d["EMA50"] = close.ewm(span=50, adjust=False).mean()
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.where(loss != 0, 100)
+    rsi = rsi.where(~((gain == 0) & (loss == 0)), 50)
+    d["RSI"] = rsi.fillna(50)
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    d["MACD"] = ema12 - ema26
+    d["MACDSignal"] = d["MACD"].ewm(span=9, adjust=False).mean()
+    prev_close = close.shift(1)
+    tr = pd.concat([(d["High"]-d["Low"]), (d["High"]-prev_close).abs(), (d["Low"]-prev_close).abs()], axis=1).max(axis=1)
+    d["ATR"] = tr.rolling(14).mean()
+    vol_mean = d["Volume"].rolling(20).mean()
+    d["VolumeRatio"] = (d["Volume"] / vol_mean.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
+    return d
 
-# =====================================
-# SINAIS
-# =====================================
+def candle_pattern(d):
+    if len(d) < 3:
+        return "Sem padrão", 0
+    a, p = d.iloc[-1], d.iloc[-2]
+    body = abs(a.Close - a.Open)
+    rng = max(a.High - a.Low, 1e-12)
+    upper = a.High - max(a.Open, a.Close)
+    lower = min(a.Open, a.Close) - a.Low
+    # Engolfo: corpo atual envolve o corpo anterior.
+    bull_engulf = (p.Close < p.Open and a.Close > a.Open and a.Open <= p.Close and a.Close >= p.Open)
+    bear_engulf = (p.Close > p.Open and a.Close < a.Open and a.Open >= p.Close and a.Close <= p.Open)
+    if bull_engulf: return "Engolfo de alta", 2
+    if bear_engulf: return "Engolfo de baixa", -2
+    if body/rng <= 0.10: return "Doji", 0
+    if lower >= body*2 and upper <= max(body*0.7, rng*0.08): return "Martelo", 1 if a.Close >= a.Open else 0
+    if upper >= body*2 and lower <= max(body*0.7, rng*0.08): return "Estrela cadente", -1 if a.Close <= a.Open else 0
+    return "Sem padrão claro", 0
 
-def gerar_condicoes(df, volume_minimo):
-
-    compra = (
-        (df["ema20"] > df["ema50"]) &
-        (df["rsi"] > 50) &
-        (df["rsi"] < 70) &
-        (df["macd"] > df["macd_signal"]) &
-        (df["macd_hist"] > 0) &
-        (df["volume_ratio"] >= volume_minimo)
-    )
-
-    venda = (
-        (df["ema20"] < df["ema50"]) &
-        (df["rsi"] < 50) &
-        (df["rsi"] > 30) &
-        (df["macd"] < df["macd_signal"]) &
-        (df["macd_hist"] < 0) &
-        (df["volume_ratio"] >= volume_minimo)
-    )
-
-    return compra, venda
-
-
-# =====================================
-# BACKTEST
-# =====================================
-
-def executar_backtest(
-    df,
-    volume_minimo,
-    custo_percentual
-):
-
-    compra, venda = gerar_condicoes(
-        df,
-        volume_minimo
-    )
-
-    operacoes = []
-
-    for i in range(50, len(df) - 1):
-
-        direcao = None
-
-        if bool(compra.iloc[i]):
-            direcao = "COMPRA"
-
-        elif bool(venda.iloc[i]):
-            direcao = "VENDA"
-
-        if direcao is None:
-            continue
-
-        # Entrada na abertura do candle seguinte
-        entrada = float(df.iloc[i + 1]["open"])
-
-        # Saída no fechamento do mesmo candle
-        saida = float(df.iloc[i + 1]["close"])
-
-        if entrada <= 0 or saida <= 0:
-            continue
-
-        if direcao == "COMPRA":
-
-            retorno_bruto = (
-                (saida / entrada) - 1
-            ) * 100
-
+def analyze(df, higher_df=None):
+    if df.empty or len(df) < 60:
+        return None
+    d = add_indicators(df).dropna(subset=["EMA50", "ATR"])
+    if len(d) < 3:
+        return None
+    x = d.iloc[-1]
+    pattern, candle_score = candle_pattern(d)
+    score = 0
+    reasons = []
+    if x.EMA20 > x.EMA50:
+        score += 25; reasons.append("EMA20 acima da EMA50")
+    else:
+        score -= 25; reasons.append("EMA20 abaixo da EMA50")
+    if x.MACD > x.MACDSignal:
+        score += 20; reasons.append("MACD comprador")
+    else:
+        score -= 20; reasons.append("MACD vendedor")
+    if 50 <= x.RSI <= 68:
+        score += 15; reasons.append("RSI favorece alta")
+    elif 32 <= x.RSI < 50:
+        score -= 15; reasons.append("RSI favorece baixa")
+    elif x.RSI > 72:
+        score -= 5; reasons.append("RSI em região esticada")
+    elif x.RSI < 28:
+        score += 5; reasons.append("RSI em região esticada")
+    score += candle_score * 8
+    if pattern != "Sem padrão claro": reasons.append(pattern)
+    # Volume é filtro complementar; em Forex/índices alguns provedores não oferecem volume confiável.
+    vr = x.VolumeRatio
+    if pd.notna(vr) and vr >= 1.2:
+        score += 10; reasons.append("Volume acima da média")
+    elif pd.notna(vr) and vr < 0.7:
+        score -= 5; reasons.append("Volume abaixo da média")
+    # Confirmação direcional no próximo timeframe disponível.
+    confirmation = "Não disponível"
+    if higher_df is not None and not higher_df.empty and len(higher_df) >= 55:
+        h = add_indicators(higher_df).iloc[-1]
+        if h.EMA20 > h.EMA50:
+            confirmation = "Alta"
+            score += 15 if x.EMA20 > x.EMA50 else -10
         else:
+            confirmation = "Baixa"
+            score += 15 if x.EMA20 < x.EMA50 else -10
+        reasons.append(f"Confirmação timeframe superior: {confirmation}")
+    score = int(max(0, min(100, 50 + score/2)))
+    if score >= 65:
+        signal = "COMPRA"
+    elif score <= 35:
+        signal = "VENDA"
+    else:
+        signal = "AGUARDAR"
+    atr = float(x.ATR) if pd.notna(x.ATR) else 0
+    price = float(x.Close)
+    if signal == "COMPRA":
+        stop, target = price - 1.5*atr, price + 2*atr
+    elif signal == "VENDA":
+        stop, target = price + 1.5*atr, price - 2*atr
+    else:
+        stop, target = np.nan, np.nan
+    return {"Sinal": signal, "Pontuação": score, "Preço": price, "RSI": float(x.RSI),
+            "Padrão candle": pattern, "Confirmação": confirmation, "Stop técnico": stop,
+            "Alvo técnico": target, "ATR": atr, "Análise": "; ".join(reasons),
+            "Data da vela": str(d.index[-1])}
 
-            retorno_bruto = (
-                (entrada / saida) - 1
-            ) * 100
+st.title("📊 KE AI TRADING 5.0")
+st.caption("Scanner técnico experimental • M1, M5 e M15 • sinais não são garantia de resultado")
+st.warning("OTC de corretoras não está conectado. Cada corretora pode ter cotações OTC próprias; este scanner usa dados públicos do Yahoo Finance e não deve ser tratado como cotação da Polarium ou de outra plataforma.")
 
-        retorno_liquido = (
-            retorno_bruto - custo_percentual
-        )
-
-        operacoes.append({
-            "Data": df.iloc[i + 1]["timestamp"],
-            "Sinal": direcao,
-            "Entrada": entrada,
-            "Saída": saida,
-            "Retorno líquido (%)": retorno_liquido,
-            "Resultado": (
-                "ACERTO"
-                if retorno_liquido > 0
-                else "ERRO"
-            )
-        })
-
-    return pd.DataFrame(operacoes)
-
-
-# =====================================
-# INTERFACE PRINCIPAL
-# =====================================
-
-st.subheader("⚙️ Configurações da análise")
-
-# Seletores visíveis na tela principal
 col1, col2 = st.columns(2)
-
 with col1:
-    ativo = st.selectbox(
-        "Escolha a criptomoeda",
-        list(ATIVOS.keys())
-    )
-
+    categories = st.multiselect("Mercados", list(ASSETS.keys()), default=["Criptomoedas", "Forex"])
 with col2:
-    periodo = st.selectbox(
-        "Escolha o período",
-        list(PERIODOS.keys())
-    )
+    timeframes = st.multiselect("Timeframes para analisar", list(INTERVALS.keys()), default=["M1", "M5", "M15"])
 
-col3, col4 = st.columns(2)
+available = {}
+for cat in categories:
+    available.update(ASSETS[cat])
+asset_names = list(available.keys())
+if not asset_names:
+    st.info("Escolha pelo menos um mercado para continuar.")
+    st.stop()
 
-with col3:
-    volume_minimo = st.slider(
-        "Volume mínimo em relação à média",
-        min_value=0.5,
-        max_value=2.0,
-        value=0.8,
-        step=0.1
-    )
+max_assets = st.slider("Quantidade máxima de ativos no scanner", 1, min(20, len(asset_names)), min(8, len(asset_names)))
+selected_assets = st.multiselect("Ativos", asset_names, default=asset_names[:max_assets])
+if not selected_assets:
+    st.info("Selecione pelo menos um ativo.")
+    st.stop()
 
-with col4:
-    custo_percentual = st.number_input(
-        "Custo estimado por operação completa (%)",
-        min_value=0.0,
-        max_value=2.0,
-        value=0.30,
-        step=0.05
-    )
+st.caption("M1 usa até 7 dias de histórico; M5/M15 usam até 60 dias, conforme disponibilidade do provedor.")
+run = st.button("🔎 ANALISAR MERCADO", type="primary", use_container_width=True)
 
-st.caption(
-    "O custo é uma estimativa configurável. "
-    "Considere taxas, spread e execução da corretora."
-)
-
-st.divider()
-
-analisar = st.button(
-    "🔎 ANALISAR MERCADO",
-    type="primary",
-    use_container_width=True
-)
-
-
-# =====================================
-# EXECUTAR ANÁLISE
-# =====================================
-
-if analisar:
-
-    try:
-
-        with st.spinner(
-            "Consultando mercado e calculando indicadores..."
-        ):
-
-            par = ATIVOS[ativo]
-
-            intervalo = PERIODOS[periodo]
-
-            df = buscar_dados(
-                par,
-                intervalo
-            )
-
-            if len(df) < 60:
-                raise ValueError(
-                    "Histórico insuficiente para análise."
-                )
-
-            df = calcular_indicadores(df)
-
-            # Período maior para confirmação
-            intervalo_maior = (
-                60 if periodo == "M15" else 240
-            )
-
-            df_maior = buscar_dados(
-                par,
-                intervalo_maior
-            )
-
-            if len(df_maior) < 60:
-                raise ValueError(
-                    "Histórico insuficiente para confirmação."
-                )
-
-            df_maior = calcular_indicadores(
-                df_maior
-            )
-
-            candle = df.iloc[-1]
-
-            candle_maior = df_maior.iloc[-1]
-
-            compra, venda = gerar_condicoes(
-                df,
-                volume_minimo
-            )
-
-            tendencia_alta = (
-                candle_maior["ema20"] >
-                candle_maior["ema50"]
-            )
-
-            tendencia_baixa = (
-                candle_maior["ema20"] <
-                candle_maior["ema50"]
-            )
-
-            sinal = "AGUARDAR"
-
-            motivo = (
-                "Não há confirmação suficiente "
-                "para uma entrada."
-            )
-
-            if (
-                bool(compra.iloc[-1])
-                and tendencia_alta
-            ):
-
-                sinal = "COMPRA"
-
-                motivo = (
-                    "Indicadores técnicos e "
-                    "tendência maior alinhados."
-                )
-
-            elif (
-                bool(venda.iloc[-1])
-                and tendencia_baixa
-            ):
-
-                sinal = "VENDA"
-
-                motivo = (
-                    "Indicadores técnicos e "
-                    "tendência maior alinhados."
-                )
-
-            elif (
-                bool(compra.iloc[-1])
-                or bool(venda.iloc[-1])
-            ):
-
-                motivo = (
-                    "Existe sinal técnico, mas "
-                    "sem confirmação do período maior."
-                )
-
-            preco = float(candle["close"])
-
-            atr = float(candle["atr"])
-
-            if sinal == "COMPRA":
-
-                stop = preco - (1.5 * atr)
-
-                alvo = preco + (2.0 * atr)
-
-            elif sinal == "VENDA":
-
-                stop = preco + (1.5 * atr)
-
-                alvo = preco - (2.0 * atr)
-
-            else:
-
-                stop = None
-
-                alvo = None
-
-            backtest = executar_backtest(
-                df,
-                volume_minimo,
-                custo_percentual
-            )
-
-        # =================================
-        # RESULTADO
-        # =================================
-
-        st.success("Análise concluída.")
-
-        st.subheader("📊 Indicadores do mercado")
-
+if run:
+    if not timeframes:
+        st.error("Selecione ao menos um timeframe.")
+        st.stop()
+    results = []
+    progress = st.progress(0)
+    status = st.empty()
+    tasks = len(selected_assets) * len(timeframes)
+    done = 0
+    for name in selected_assets:
+        symbol = available[name]
+        fetched = {}
+        for tf in ["M1", "M5", "M15"]:
+            if tf in timeframes or (tf == "M5" and "M1" in timeframes) or (tf == "M15" and "M5" in timeframes):
+                interval, period = INTERVALS[tf]
+                try:
+                    fetched[tf] = get_data(symbol, interval, period)
+                except Exception:
+                    fetched[tf] = pd.DataFrame()
+        for tf in timeframes:
+            higher = {"M1": "M5", "M5": "M15", "M15": None}[tf]
+            hdf = fetched.get(higher) if higher else None
+            result = analyze(fetched.get(tf, pd.DataFrame()), hdf)
+            if result:
+                result.update({"Ativo": name, "Símbolo": symbol, "Timeframe": tf})
+                results.append(result)
+            done += 1
+            progress.progress(min(1.0, done/max(tasks, 1)))
+            status.write(f"Analisando {name} • {tf}")
+    progress.empty(); status.empty()
+    if not results:
+        st.error("Não foi possível obter dados suficientes. Tente menos ativos ou outro timeframe. O provedor pode limitar consultas intradiárias.")
+    else:
+        out = pd.DataFrame(results)
+        out = out.sort_values(["Pontuação"], ascending=False)
+        st.subheader("Ranking das oportunidades técnicas")
+        st.caption("A pontuação é um índice de alinhamento dos indicadores, não uma probabilidade de acerto.")
+        display_cols = ["Ativo", "Timeframe", "Sinal", "Pontuação", "Preço", "RSI", "Padrão candle", "Confirmação"]
+        st.dataframe(out[display_cols].round(4), use_container_width=True, hide_index=True)
+        buys = out[out["Sinal"] == "COMPRA"]
+        sells = out[out["Sinal"] == "VENDA"]
         c1, c2, c3 = st.columns(3)
-
-        c1.metric(
-            "Preço",
-            f"US$ {preco:,.2f}"
-        )
-
-        c2.metric(
-            "RSI 14",
-            f"{candle['rsi']:.2f}"
-        )
-
-        c3.metric(
-            "ATR 14",
-            f"{atr:.4f}"
-        )
-
-        c4, c5, c6 = st.columns(3)
-
-        c4.metric(
-            "EMA 20",
-            f"US$ {candle['ema20']:,.2f}"
-        )
-
-        c5.metric(
-            "EMA 50",
-            f"US$ {candle['ema50']:,.2f}"
-        )
-
-        c6.metric(
-            "Volume / média",
-            f"{candle['volume_ratio']:.2f}x"
-        )
-
-        st.divider()
-
-        st.subheader("📈 Confirmação de tendência")
-
-        periodo_confirmacao = (
-            "H1" if periodo == "M15" else "H4"
-        )
-
-        st.write(
-            f"Período principal: **{periodo}**"
-        )
-
-        st.write(
-            f"Período de confirmação: "
-            f"**{periodo_confirmacao}**"
-        )
-
-        if tendencia_alta:
-
-            st.success(
-                "Tendência do período maior: ALTA"
-            )
-
-        elif tendencia_baixa:
-
-            st.error(
-                "Tendência do período maior: BAIXA"
-            )
-
-        else:
-
-            st.warning(
-                "Tendência do período maior: INDEFINIDA"
-            )
-
-        st.divider()
-
-        st.subheader("🎯 Sinal do sistema")
-
-        if sinal == "COMPRA":
-
-            st.success("🟢 COMPRA")
-
-        elif sinal == "VENDA":
-
-            st.error("🔴 VENDA")
-
-        else:
-
-            st.warning("🟡 AGUARDAR")
-
-        st.write(motivo)
-
-        if stop is not None:
-
-            r1, r2, r3 = st.columns(3)
-
-            r1.metric(
-                "Entrada de referência",
-                f"US$ {preco:,.2f}"
-            )
-
-            r2.metric(
-                "Stop técnico",
-                f"US$ {stop:,.2f}"
-            )
-
-            r3.metric(
-                "Alvo técnico",
-                f"US$ {alvo:,.2f}"
-            )
-
-            st.caption(
-                "Valores estimados pelo ATR. "
-                "Não são ordens enviadas à corretora."
-            )
-
-        st.divider()
-
-        # =================================
-        # GRÁFICOS
-        # =================================
-
-        st.subheader("📉 Gráfico de preços")
-
-        grafico = df.set_index(
-            "timestamp"
-        )[["close", "ema20", "ema50"]]
-
-        st.line_chart(grafico)
-
-        st.subheader("📊 MACD")
-
-        st.line_chart(
-            df.set_index("timestamp")[
-                ["macd", "macd_signal", "macd_hist"]
-            ]
-        )
-
-        st.subheader("📊 Volatilidade - ATR")
-
-        st.line_chart(
-            df.set_index("timestamp")[["atr"]]
-        )
-
-        # =================================
-        # BACKTEST
-        # =================================
-
-        st.divider()
-
-        st.subheader("🧪 Backtest histórico")
-
-        if backtest.empty:
-
-            st.warning(
-                "Nenhuma operação encontrada "
-                "com os filtros atuais."
-            )
-
-        else:
-
-            total = len(backtest)
-
-            acertos = int(
-                (backtest["Resultado"] == "ACERTO").sum()
-            )
-
-            erros = total - acertos
-
-            taxa = (
-                acertos / total
-            ) * 100
-
-            retorno_medio = backtest[
-                "Retorno líquido (%)"
-            ].mean()
-
-            retorno_acumulado = (
-                (
-                    1 +
-                    backtest["Retorno líquido (%)"] / 100
-                ).prod() - 1
-            ) * 100
-
-            b1, b2, b3 = st.columns(3)
-
-            b1.metric(
-                "Operações",
-                total
-            )
-
-            b2.metric(
-                "Acertos",
-                acertos
-            )
-
-            b3.metric(
-                "Taxa de acerto",
-                f"{taxa:.2f}%"
-            )
-
-            b4, b5, b6 = st.columns(3)
-
-            b4.metric(
-                "Erros",
-                erros
-            )
-
-            b5.metric(
-                "Retorno médio",
-                f"{retorno_medio:.3f}%"
-            )
-
-            b6.metric(
-                "Retorno acumulado",
-                f"{retorno_acumulado:.2f}%"
-            )
-
-            st.write("### Resultado por tipo de sinal")
-
-            for tipo in ["COMPRA", "VENDA"]:
-
-                parte = backtest[
-                    backtest["Sinal"] == tipo
-                ]
-
-                if len(parte) > 0:
-
-                    acertos_tipo = int(
-                        (
-                            parte["Resultado"] == "ACERTO"
-                        ).sum()
-                    )
-
-                    taxa_tipo = (
-                        acertos_tipo / len(parte)
-                    ) * 100
-
-                    st.write(
-                        f"**{tipo}:** "
-                        f"{acertos_tipo}/{len(parte)} "
-                        f"acertos — {taxa_tipo:.2f}%"
-                    )
-
-            st.write("### Últimas operações")
-
-            st.dataframe(
-                backtest.tail(30),
-                use_container_width=True
-            )
-
-            csv = backtest.to_csv(
-                index=False
-            ).encode("utf-8-sig")
-
-            st.download_button(
-                "📥 Baixar histórico do backtest",
-                data=csv,
-                file_name="ke_ai_trading_backtest.csv",
-                mime="text/csv"
-            )
-
-            st.caption(
-                "Backtest simplificado: entrada na abertura "
-                "do candle seguinte e saída no fechamento "
-                "desse candle. Não simula execução real, "
-                "liquidez, stop ou alvo. O custo configurado "
-                "é descontado do retorno. Resultados passados "
-                "não garantem resultados futuros."
-            )
-
-    except Exception as erro:
-
-        st.error(
-            f"Erro na análise: {erro}"
-        )
-
-else:
-
-    st.info(
-        "Escolha a criptomoeda e o período acima. "
-        "Depois clique em ANALISAR MERCADO."
-    )
-
-
-st.divider()
-
-st.caption(
-    "KE AI TRADING 4.0 | Sistema experimental "
-    "de análise técnica. Não executa operações financeiras."
-)
+        c1.metric("Oportunidades de compra", len(buys))
+        c2.metric("Oportunidades de venda", len(sells))
+        c3.metric("Aguardar", int((out["Sinal"] == "AGUARDAR").sum()))
+        st.subheader("Detalhes dos sinais")
+        for _, row in out.iterrows():
+            with st.expander(f"{row['Ativo']} • {row['Timeframe']} • {row['Sinal']} • Score {row['Pontuação']}/100"):
+                a, b, c = st.columns(3)
+                a.metric("Preço da última vela fechada", f"{row['Preço']:.6g}")
+                b.metric("Stop técnico estimado", "—" if pd.isna(row['Stop técnico']) else f"{row['Stop técnico']:.6g}")
+                c.metric("Alvo técnico estimado", "—" if pd.isna(row['Alvo técnico']) else f"{row['Alvo técnico']:.6g}")
+                st.write(f"**RSI:** {row['RSI']:.1f} | **ATR:** {row['ATR']:.6g}")
+                st.write(f"**Padrão:** {row['Padrão candle']} | **Confirmação:** {row['Confirmação']}")
+                st.write(f"**Critérios:** {row['Análise']}")
+                st.caption(f"Última vela considerada: {row['Data da vela']}")
+        csv = out.to_csv(index=False).encode("utf-8-sig")
+        st.download_button("Baixar relatório CSV", csv, "ke_ai_trading_5_scanner.csv", "text/csv")
+
+with st.expander("Como interpretar e limitações"):
+    st.markdown("""
+    - **Pontuação 0–100:** mede alinhamento técnico das regras; não é chance percentual de lucro.
+    - **Candles:** identifica engolfo, martelo, estrela cadente e doji com regras simplificadas. O contexto e a localização do padrão também importam.
+    - **Stop/alvo:** estimativas baseadas no ATR; não são ordens enviadas à corretora.
+    - **M1/M5/M15:** dados intradiários podem atrasar, faltar ou sofrer limitação do provedor.
+    - **OTC:** não incluído. Para isso será necessário integrar a fonte de cotações autorizada pela corretora escolhida.
+    - **Execução:** o aplicativo apenas analisa; não abre operações nem acessa contas de corretora.
+    """)
+
+st.caption(f"KE AI TRADING 5.0 • Atualizado em {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
