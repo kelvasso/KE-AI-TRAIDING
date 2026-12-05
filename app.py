@@ -6,17 +6,41 @@ import requests
 from datetime import datetime, timedelta, timezone
 
 # =====================================================
-# KE AI TRADING 5.4
+# KE AI TRADING 5.5 - LAYOUT MOBILE
 # =====================================================
 
 st.set_page_config(
     page_title="KE AI TRADING",
     page_icon="📊",
-    layout="wide"
+    layout="centered"
 )
 
+st.markdown("""
+<style>
+.block-container {
+    max-width: 760px !important;
+    padding-top: 1rem !important;
+    padding-left: 0.8rem !important;
+    padding-right: 0.8rem !important;
+    padding-bottom: 2rem !important;
+}
+div[data-testid="stVerticalBlock"] {
+    gap: 0.65rem;
+}
+div[data-testid="stMetric"] {
+    background: rgba(128,128,128,0.08);
+    border: 1px solid rgba(128,128,128,0.18);
+    border-radius: 12px;
+    padding: 8px 10px;
+}
+div[data-testid="stDataFrame"] {
+    max-width: 100%;
+}
+</style>
+""", unsafe_allow_html=True)
+
 st.title("📊 KE AI TRADING")
-st.caption("Versão 5.4 | Scanner, padrões de velas e monitor")
+st.caption("Versão 5.5 | Scanner, padrões de velas e monitor compacto")
 
 BASE_URL = "https://api.kraken.com/0/public"
 
@@ -197,7 +221,6 @@ def identificar_vela(df):
     alta = fechamento > abertura
     baixa = fechamento < abertura
 
-    # Valores da vela anterior
     ant_abertura = float(anterior["open"])
     ant_fechamento = float(anterior["close"])
 
@@ -208,7 +231,6 @@ def identificar_vela(df):
     direcao = "Neutra"
     acao = "Sem padrão específico"
 
-    # Engolfo de alta
     if (
         baixa is False
         and ant_baixa
@@ -220,7 +242,6 @@ def identificar_vela(df):
         direcao = "Altista"
         acao = "Pressão compradora"
 
-    # Engolfo de baixa
     elif (
         baixa
         and ant_alta
@@ -232,13 +253,11 @@ def identificar_vela(df):
         direcao = "Baixista"
         acao = "Pressão vendedora"
 
-    # Doji
     elif corpo_relativo <= 0.10:
         padrao = "Doji"
         direcao = "Indefinida"
         acao = "Indecisão do mercado"
 
-    # Martelo
     elif (
         inf_relativo >= 0.55
         and sup_relativo <= 0.15
@@ -248,7 +267,6 @@ def identificar_vela(df):
         direcao = "Possível alta"
         acao = "Rejeição de preços baixos"
 
-    # Estrela cadente
     elif (
         sup_relativo >= 0.55
         and inf_relativo <= 0.15
@@ -258,7 +276,6 @@ def identificar_vela(df):
         direcao = "Possível baixa"
         acao = "Rejeição de preços altos"
 
-    # Harami de alta
     elif (
         ant_baixa
         and alta
@@ -269,7 +286,6 @@ def identificar_vela(df):
         direcao = "Possível alta"
         acao = "Possível perda de força vendedora"
 
-    # Harami de baixa
     elif (
         ant_alta
         and baixa
@@ -280,7 +296,6 @@ def identificar_vela(df):
         direcao = "Possível baixa"
         acao = "Possível perda de força compradora"
 
-    # Marubozu
     elif corpo_relativo >= 0.85 and alta:
         padrao = "Marubozu de alta"
         direcao = "Altista"
@@ -401,8 +416,6 @@ def analisar_ativo(nome, par, periodo):
 
     vela = identificar_vela(df)
 
-    # O padrão da vela informa a leitura,
-    # mas não substitui a confirmação dos indicadores.
     if compra > venda and compra >= 3:
         sinal = "COMPRA"
         forca = compra
@@ -533,35 +546,46 @@ if st.button(
 
 
 # =====================================================
-# RESULTADO DO SCANNER
+# RESULTADO DO SCANNER - CARTÕES
 # =====================================================
 
 st.subheader("2. Melhores ativos encontrados")
 
 if st.session_state.ultimo_scanner:
 
-    tabela = pd.DataFrame(
-        st.session_state.ultimo_scanner
-    )
+    for item in st.session_state.ultimo_scanner:
 
-    colunas = [
-        "Ativo",
-        "Sinal",
-        "Força",
-        "RSI",
-        "Padrão",
-        "AÇÃO DA VELA",
-        "Direção da vela",
-        "Corpo",
-        "Pavio",
-        "Preço da vela"
-    ]
+        with st.container(border=True):
 
-    st.dataframe(
-        tabela[colunas],
-        use_container_width=True,
-        hide_index=True
-    )
+            topo = st.columns([2, 1])
+            topo[0].markdown(f"### {item['Ativo']}")
+            topo[1].metric("Força", item["Força"])
+
+            if item["Sinal"] == "COMPRA":
+                st.success("🟢 COMPRA")
+            elif item["Sinal"] == "VENDA":
+                st.error("🔴 VENDA")
+            else:
+                st.warning("🟡 AGUARDAR")
+
+            c1, c2 = st.columns(2)
+
+            c1.markdown(f"**Timeframe:** {periodo_escolhido}")
+            c2.markdown(f"**RSI:** {item['RSI']}")
+
+            st.markdown(f"**Padrão:** {item['Padrão']}")
+            st.markdown(f"**Ação da vela:** {item['AÇÃO DA VELA']}")
+
+            c3, c4 = st.columns(2)
+
+            c3.markdown(f"**Direção:** {item['Direção da vela']}")
+            c4.markdown(
+                f"**Corpo / pavio:** {item['Corpo']} / {item['Pavio']}"
+            )
+
+            st.caption(
+                f"Preço de fechamento da vela: {item['Preço da vela']:.8f}"
+            )
 
 else:
     st.info("Clique em ANALISAR MERCADO.")
@@ -647,7 +671,7 @@ else:
 
 
 # =====================================================
-# MONITOR AUTOMÁTICO
+# MONITOR AUTOMÁTICO - CARTÕES
 # =====================================================
 
 st.divider()
@@ -738,8 +762,6 @@ def monitorar_sinais():
 
         if em_andamento:
 
-            linhas = []
-
             for sinal in em_andamento:
 
                 restante = max(
@@ -751,23 +773,36 @@ def monitorar_sinais():
                     )
                 )
 
-                linhas.append({
-                    "Ativo": sinal["Ativo"],
-                    "Período": sinal["Período"],
-                    "Direção": sinal["Direção"],
-                    "Entrada": sinal["Entrada"],
-                    "Preço atual": sinal["Preço atual"],
-                    "Tempo restante": (
-                        f"{restante // 60:02d}:"
-                        f"{restante % 60:02d}"
-                    )
-                })
+                tempo = (
+                    f"{restante // 60:02d}:"
+                    f"{restante % 60:02d}"
+                )
 
-            st.dataframe(
-                pd.DataFrame(linhas),
-                use_container_width=True,
-                hide_index=True
-            )
+                with st.container(border=True):
+
+                    topo = st.columns([2, 1])
+
+                    topo[0].markdown(f"### {sinal['Ativo']}")
+
+                    topo[1].markdown(
+                        f"**{sinal['Período']} · {sinal['Direção']}**"
+                    )
+
+                    c1, c2 = st.columns(2)
+
+                    c1.metric(
+                        "Preço de entrada",
+                        f"{sinal['Entrada']:.8f}"
+                    )
+
+                    c2.metric(
+                        "Preço atual",
+                        f"{sinal['Preço atual']:.8f}"
+                    )
+
+                    st.info(
+                        f"⏱️ Tempo restante: **{tempo}**"
+                    )
 
         else:
             st.success("Todos os sinais foram finalizados.")
@@ -780,7 +815,7 @@ monitorar_sinais()
 
 
 # =====================================================
-# HISTÓRICO
+# HISTÓRICO - CARTÕES
 # =====================================================
 
 st.divider()
@@ -790,12 +825,6 @@ if st.session_state.historico_resultados:
 
     historico = pd.DataFrame(
         st.session_state.historico_resultados
-    )
-
-    st.dataframe(
-        historico,
-        use_container_width=True,
-        hide_index=True
     )
 
     total = len(historico)
@@ -808,14 +837,44 @@ if st.session_state.historico_resultados:
         historico[historico["Resultado"] == "LOSS"]
     )
 
+    empates = len(
+        historico[historico["Resultado"] == "EMPATE"]
+    )
+
     taxa = wins / total * 100 if total else 0
 
-    c1, c2, c3, c4 = st.columns(4)
+    st.markdown(
+        f"**Operações:** {total} · **WIN:** {wins} · "
+        f"**LOSS:** {losses} · **EMPATE:** {empates}"
+    )
 
-    c1.metric("Total", total)
-    c2.metric("WIN", wins)
-    c3.metric("LOSS", losses)
-    c4.metric("Taxa de WIN", f"{taxa:.1f}%")
+    st.metric("Taxa de WIN", f"{taxa:.1f}%")
+
+    for item in reversed(st.session_state.historico_resultados):
+
+        with st.container(border=True):
+
+            topo = st.columns([2, 1])
+
+            topo[0].markdown(
+                f"**{item['Ativo']} · {item['Período']}**"
+            )
+
+            if item["Resultado"] == "WIN":
+                topo[1].success("WIN")
+            elif item["Resultado"] == "LOSS":
+                topo[1].error("LOSS")
+            else:
+                topo[1].warning("EMPATE")
+
+            st.caption(
+                f"{item['Direção']} · Entrada: {item['Entrada']:.8f} · "
+                f"Saída: {item['Saída']:.8f}"
+            )
+
+            st.caption(
+                f"Variação: {item['Variação (%)']:.5f}%"
+            )
 
 else:
     st.info("Nenhum resultado finalizado ainda.")
