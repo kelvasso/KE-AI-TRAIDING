@@ -4,68 +4,128 @@ import pandas as pd
 import requests
 
 st.set_page_config(
-    page_title="KE AI Trading",
+    page_title="KE AI TRADING",
     page_icon="📈",
     layout="wide"
 )
 
 st.title("📈 KE AI TRADING")
-st.caption("Inteligência de mercado | BTC e ETH")
+st.caption("Análise técnica de criptomoedas | Fonte: Kraken")
 
-ativo = st.selectbox(
-    "Escolha o ativo",
-    ["BTCUSDT", "ETHUSDT"]
-)
+ativos = {
+    "Bitcoin (BTC)": "XBTUSD",
+    "Ethereum (ETH)": "ETHUSD"
+}
 
-periodo = st.selectbox(
-    "Período de análise",
-    ["15m", "1h"]
-)
+periodos = {
+    "15 minutos (M15)": 15,
+    "1 hora (H1)": 60
+}
 
-if st.button("ANALISAR MERCADO"):
-    url = "https://api.binance.com/api/v3/klines"
+ativo_nome = st.selectbox("Escolha o ativo", list(ativos.keys()))
+periodo_nome = st.selectbox("Período de análise", list(periodos.keys()))
+
+if st.button("ANALISAR MERCADO", type="primary"):
+
+    url = "https://api.kraken.com/0/public/OHLC"
 
     parametros = {
-        "symbol": ativo,
-        "interval": periodo,
-        "limit": 100
+        "pair": ativos[ativo_nome],
+        "interval": periodos[periodo_nome]
     }
 
     try:
         resposta = requests.get(
             url,
             params=parametros,
-            timeout=15
+            timeout=20
         )
+
         resposta.raise_for_status()
-
         dados = resposta.json()
-        df = pd.DataFrame(dados)
 
-        df["close"] = pd.to_numeric(df[4])
+        if dados.get("error"):
+            raise Exception(", ".join(dados["error"]))
+
+        resultado = dados["result"]
+        chave = next(k for k in resultado if k != "last")
+        velas = resultado[chave]
+
+        if len(velas) < 51:
+            raise Exception("Dados insuficientes para análise.")
+
+        df = pd.DataFrame(
+            velas,
+            columns=[
+                "timestamp", "open", "high", "low",
+                "close", "vwap", "volume", "trades"
+            ]
+        )
+
+        for coluna in ["open", "high", "low", "close",
+                       "vwap", "volume"]:
+            df[coluna] = pd.to_numeric(df[coluna])
+
+        df["data"] = pd.to_datetime(
+            df["timestamp"], unit="s", utc=True
+        )
+
         df["ema20"] = df["close"].ewm(
             span=20, adjust=False
         ).mean()
+
         df["ema50"] = df["close"].ewm(
             span=50, adjust=False
         ).mean()
 
+        # A última vela pode ainda estar em formação.
+        # Usamos a anterior para evitar sinal baseado nela.
         ultimo = df.iloc[-2]
 
+        st.subheader(f"Resultado: {ativo_nome}")
+
         st.metric(
-            "Último fechamento",
-            f'{ultimo["close"]:,.2f}'
+            "Último fechamento confirmado",
+            f'{ultimo["close"]:,.2f} USD'
+        )
+
+        st.metric(
+            "EMA 20",
+            f'{ultimo["ema20"]:,.2f}'
+        )
+
+        st.metric(
+            "EMA 50",
+            f'{ultimo["ema50"]:,.2f}'
         )
 
         if ultimo["ema20"] > ultimo["ema50"]:
             st.success("TENDÊNCIA DE ALTA")
+            st.write(
+                "A EMA 20 está acima da EMA 50. "
+                "O cenário indica predominância compradora."
+            )
+
         elif ultimo["ema20"] < ultimo["ema50"]:
             st.error("TENDÊNCIA DE BAIXA")
+            st.write(
+                "A EMA 20 está abaixo da EMA 50. "
+                "O cenário indica predominância vendedora."
+            )
+
         else:
             st.info("TENDÊNCIA INDEFINIDA")
 
-        st.line_chart(
-            df.set_index(0)[["close", "ema20", "ema50"]]
+        grafico = df.tail(100).set_index("data")[
+            ["close", "ema20", "ema50"]
+        ]
+
+        st.subheader("Gráfico de preços e médias")
+        st.line_chart(grafico)
+
+        st.caption(
+            "Análise baseada em candles fechados. "
+            "Não representa garantia de resultado."
         )
 
     except Exception as erro:
