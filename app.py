@@ -3,11 +3,14 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+import time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
-# =====================================================
-# KE AI TRADING 5.5 - LAYOUT MOBILE
-# =====================================================
+# =========================================================
+# KE AI TRADING v6.0
+# Monitoramento automático dos 3 melhores ativos
+# =========================================================
 
 st.set_page_config(
     page_title="KE AI TRADING",
@@ -18,31 +21,31 @@ st.set_page_config(
 st.markdown("""
 <style>
 .block-container {
-    max-width: 760px !important;
-    padding-top: 1rem !important;
-    padding-left: 0.8rem !important;
-    padding-right: 0.8rem !important;
-    padding-bottom: 2rem !important;
+    max-width: 720px !important;
+    padding: 1rem 0.65rem 2rem 0.65rem !important;
 }
 div[data-testid="stVerticalBlock"] {
-    gap: 0.65rem;
+    gap: 0.55rem;
 }
 div[data-testid="stMetric"] {
     background: rgba(128,128,128,0.08);
     border: 1px solid rgba(128,128,128,0.18);
     border-radius: 12px;
-    padding: 8px 10px;
+    padding: 8px;
 }
-div[data-testid="stDataFrame"] {
-    max-width: 100%;
+div.stButton > button {
+    width: 100%;
+    border-radius: 10px;
+    min-height: 42px;
 }
 </style>
 """, unsafe_allow_html=True)
 
 st.title("📊 KE AI TRADING")
-st.caption("Versão 5.5 | Scanner, padrões de velas e monitor compacto")
+st.caption("Versão 6.0 | Scanner + confirmação + monitor automático")
 
 BASE_URL = "https://api.kraken.com/0/public"
+FUSO = ZoneInfo("America/Sao_Paulo")
 
 ATIVOS = {
     "BTC/USD": "XBTUSD",
@@ -50,76 +53,105 @@ ATIVOS = {
     "SOL/USD": "SOLUSD",
     "XRP/USD": "XRPUSD",
     "ADA/USD": "ADAUSD",
-    "DOGE/USD": "DOGEUSD",
+    "DOGE/USD": "XDGUSD",
     "LTC/USD": "LTCUSD",
     "LINK/USD": "LINKUSD"
 }
 
-PERIODOS = {"M1": 1, "M5": 5, "M15": 15}
+PERIODOS = {
+    "M1": 1,
+    "M5": 5,
+    "M15": 15
+}
+
+INTERVALO_ATUALIZACAO = 5
+INTERVALO_CONSULTA_ATIVO = 8
+TOLERANCIA_ENTRADA_SEGUNDOS = 10
 
 
-# =====================================================
-# NORMALIZAÇÃO DOS PARES KRAKEN
-# =====================================================
+# =========================================================
+# FUNÇÕES DE DATA E HORA
+# =========================================================
 
-def normalizar_par(par):
-    par = str(par).upper().replace("/", "")
-
-    if par.startswith("XXBT"):
-        par = par[1:]
-
-    elif par.startswith("X") and par.endswith("ZUSD"):
-        par = par[1:]
-
-    par = par.replace("ZUSD", "USD")
-
-    if par in ("XDGUSD", "DGUSD", "XDGZUSD"):
-        par = "DOGEUSD"
-
-    return par
+def agora_utc():
+    return datetime.now(timezone.utc)
 
 
-def obter_preco(precos, par):
-    procurado = normalizar_par(par)
+def horario_br(data):
+    if data is None:
+        return "--:--:--"
 
-    for chave, valor in precos.items():
-        if normalizar_par(chave) == procurado:
-            return float(valor)
-
-    return None
+    return data.astimezone(FUSO).strftime("%H:%M:%S")
 
 
-# =====================================================
-# DADOS KRAKEN
-# =====================================================
+def converter_horario(data):
+    if isinstance(data, pd.Timestamp):
+        return data.to_pydatetime()
 
-@st.cache_data(ttl=20)
+    return data
+
+
+def segundos_restantes(data):
+    if data is None:
+        return 0
+
+    return max(
+        0,
+        int((data - agora_utc()).total_seconds())
+    )
+
+
+# =========================================================
+# CONSULTA À KRAKEN
+# =========================================================
+
 def buscar_candles(par):
     resposta = requests.get(
         f"{BASE_URL}/OHLC",
-        params={"pair": par, "interval": 1},
-        timeout=15
+        params={
+            "pair": par,
+            "interval": 1
+        },
+        timeout=12
     )
-    resposta.raise_for_status()
 
+    resposta.raise_for_status()
     dados = resposta.json()
 
     if dados.get("error"):
         raise ValueError(str(dados["error"]))
 
     resultado = dados["result"]
-    chave = next(k for k in resultado if k != "last")
+    chave = next(
+        k for k in resultado
+        if k != "last"
+    )
 
     df = pd.DataFrame(
         resultado[chave],
         columns=[
-            "time", "open", "high", "low",
-            "close", "vwap", "volume", "count"
+            "time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "vwap",
+            "volume",
+            "count"
         ]
     )
 
-    for coluna in ["open", "high", "low", "close", "volume"]:
-        df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
+    for coluna in [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume"
+    ]:
+        df[coluna] = pd.to_numeric(
+            df[coluna],
+            errors="coerce"
+        )
 
     df["time"] = pd.to_datetime(
         pd.to_numeric(df["time"]),
@@ -128,39 +160,59 @@ def buscar_candles(par):
     )
 
     df = df.set_index("time")
-    df = df[["open", "high", "low", "close", "volume"]]
-    df = df.dropna()
 
-    # Remove a vela M1 em formação
-    if len(df) > 1:
-        df = df.iloc[:-1]
+    df = df[
+        ["open", "high", "low", "close", "volume"]
+    ].dropna()
 
-    return df
+    if len(df) < 60:
+        raise ValueError("Histórico insuficiente")
 
+    # A última linha representa a vela M1 em formação.
+    preco_atual = float(df.iloc[-1]["close"])
 
-@st.cache_data(ttl=3)
-def buscar_precos(pares):
-    resposta = requests.get(
-        f"{BASE_URL}/Ticker",
-        params={"pair": ",".join(pares)},
-        timeout=15
-    )
-    resposta.raise_for_status()
+    # Indicadores utilizam somente velas fechadas.
+    fechadas = df.iloc[:-1].copy()
 
-    dados = resposta.json()
-
-    if dados.get("error"):
-        raise ValueError(str(dados["error"]))
-
-    return {
-        chave: float(valor["c"][0])
-        for chave, valor in dados["result"].items()
-    }
+    return fechadas, preco_atual
 
 
-# =====================================================
-# INDICADORES
-# =====================================================
+# =========================================================
+# CONSTRUÇÃO DOS TIMEFRAMES
+# =========================================================
+
+def preparar_timeframe(df, minutos):
+    if minutos == 1:
+        return df.copy()
+
+    periodo = f"{minutos}min"
+
+    agrupado = df.resample(
+        periodo,
+        label="left",
+        closed="left"
+    ).agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum"
+    }).dropna()
+
+    agora = pd.Timestamp.now(tz="UTC")
+    inicio_bloco_atual = agora.floor(periodo)
+
+    # Retira qualquer bloco que ainda não terminou.
+    agrupado = agrupado[
+        agrupado.index < inicio_bloco_atual
+    ]
+
+    return agrupado
+
+
+# =========================================================
+# INDICADOR RSI
+# =========================================================
 
 def calcular_rsi(serie, periodo=14):
     delta = serie.diff()
@@ -182,15 +234,16 @@ def calcular_rsi(serie, periodo=14):
 
     rs = media_ganhos / media_perdas.replace(0, np.nan)
 
-    return (100 - 100 / (1 + rs)).fillna(50)
+    return (
+        100 - 100 / (1 + rs)
+    ).fillna(50)
 
 
-# =====================================================
-# PADRÕES DE VELAS
-# =====================================================
+# =========================================================
+# IDENTIFICAÇÃO DOS PADRÕES DE VELAS
+# =========================================================
 
 def identificar_vela(df):
-
     atual = df.iloc[-1]
     anterior = df.iloc[-2]
 
@@ -203,20 +256,14 @@ def identificar_vela(df):
     amplitude = maxima - minima
 
     if amplitude <= 0:
-        return {
-            "Padrao": "Indefinido",
-            "Acao": "Sem amplitude",
-            "Direcao": "Neutra",
-            "Corpo": "Indefinido",
-            "Pavio": "Indefinido"
-        }
+        return "Vela indefinida", "Neutra"
 
-    pavio_superior = maxima - max(abertura, fechamento)
-    pavio_inferior = min(abertura, fechamento) - minima
+    pavio_sup = maxima - max(abertura, fechamento)
+    pavio_inf = min(abertura, fechamento) - minima
 
-    corpo_relativo = corpo / amplitude
-    sup_relativo = pavio_superior / amplitude
-    inf_relativo = pavio_inferior / amplitude
+    corpo_rel = corpo / amplitude
+    sup_rel = pavio_sup / amplitude
+    inf_rel = pavio_inf / amplitude
 
     alta = fechamento > abertura
     baixa = fechamento < abertura
@@ -227,170 +274,121 @@ def identificar_vela(df):
     ant_alta = ant_fechamento > ant_abertura
     ant_baixa = ant_fechamento < ant_abertura
 
-    padrao = "Vela comum"
-    direcao = "Neutra"
-    acao = "Sem padrão específico"
-
     if (
-        baixa is False
+        alta
         and ant_baixa
         and abertura <= ant_fechamento
         and fechamento >= ant_abertura
         and corpo > abs(ant_fechamento - ant_abertura)
     ):
-        padrao = "Engolfo de alta"
-        direcao = "Altista"
-        acao = "Pressão compradora"
+        return "Engolfo de alta", "Altista"
 
-    elif (
+    if (
         baixa
         and ant_alta
         and abertura >= ant_fechamento
         and fechamento <= ant_abertura
         and corpo > abs(ant_fechamento - ant_abertura)
     ):
-        padrao = "Engolfo de baixa"
-        direcao = "Baixista"
-        acao = "Pressão vendedora"
+        return "Engolfo de baixa", "Baixista"
 
-    elif corpo_relativo <= 0.10:
-        padrao = "Doji"
-        direcao = "Indefinida"
-        acao = "Indecisão do mercado"
+    if corpo_rel <= 0.10:
+        return "Doji", "Indefinida"
 
-    elif (
-        inf_relativo >= 0.55
-        and sup_relativo <= 0.15
-        and corpo_relativo <= 0.35
+    if (
+        inf_rel >= 0.55
+        and sup_rel <= 0.15
+        and corpo_rel <= 0.35
     ):
-        padrao = "Martelo"
-        direcao = "Possível alta"
-        acao = "Rejeição de preços baixos"
+        return "Martelo", "Possível alta"
 
-    elif (
-        sup_relativo >= 0.55
-        and inf_relativo <= 0.15
-        and corpo_relativo <= 0.35
+    if (
+        sup_rel >= 0.55
+        and inf_rel <= 0.15
+        and corpo_rel <= 0.35
     ):
-        padrao = "Estrela cadente"
-        direcao = "Possível baixa"
-        acao = "Rejeição de preços altos"
+        return "Estrela cadente", "Possível baixa"
 
-    elif (
+    if (
         ant_baixa
         and alta
         and abertura > ant_fechamento
         and fechamento < ant_abertura
     ):
-        padrao = "Harami de alta"
-        direcao = "Possível alta"
-        acao = "Possível perda de força vendedora"
+        return "Harami de alta", "Possível alta"
 
-    elif (
+    if (
         ant_alta
         and baixa
         and abertura < ant_fechamento
         and fechamento > ant_abertura
     ):
-        padrao = "Harami de baixa"
-        direcao = "Possível baixa"
-        acao = "Possível perda de força compradora"
+        return "Harami de baixa", "Possível baixa"
 
-    elif corpo_relativo >= 0.85 and alta:
-        padrao = "Marubozu de alta"
-        direcao = "Altista"
-        acao = "Domínio comprador"
+    if corpo_rel >= 0.85 and alta:
+        return "Marubozu de alta", "Altista"
 
-    elif corpo_relativo >= 0.85 and baixa:
-        padrao = "Marubozu de baixa"
-        direcao = "Baixista"
-        acao = "Domínio vendedor"
+    if corpo_rel >= 0.85 and baixa:
+        return "Marubozu de baixa", "Baixista"
 
-    elif alta:
-        acao = "Compradores dominaram a vela"
-        direcao = "Altista"
+    if alta:
+        return "Vela de alta", "Altista"
 
-    elif baixa:
-        acao = "Vendedores dominaram a vela"
-        direcao = "Baixista"
+    if baixa:
+        return "Vela de baixa", "Baixista"
 
-    if corpo_relativo >= 0.65:
-        tamanho_corpo = "Grande"
-    elif corpo_relativo <= 0.20:
-        tamanho_corpo = "Pequeno"
-    else:
-        tamanho_corpo = "Médio"
-
-    if sup_relativo > inf_relativo * 1.5:
-        pavio = "Superior predominante"
-    elif inf_relativo > sup_relativo * 1.5:
-        pavio = "Inferior predominante"
-    else:
-        pavio = "Pavios equilibrados"
-
-    return {
-        "Padrao": padrao,
-        "Acao": acao,
-        "Direcao": direcao,
-        "Corpo": tamanho_corpo,
-        "Pavio": pavio
-    }
+    return "Vela neutra", "Neutra"
 
 
-# =====================================================
-# ANÁLISE DO ATIVO
-# =====================================================
+# =========================================================
+# ANÁLISE TÉCNICA
+# =========================================================
 
-def analisar_ativo(nome, par, periodo):
+def analisar_ativo(nome, par, minutos):
+    df_m1, preco_atual = buscar_candles(par)
 
-    df = buscar_candles(par)
-
-    if len(df) < 60:
-        raise ValueError("Histórico insuficiente")
-
-    if periodo > 1:
-
-        df = df.resample(f"{periodo}min").agg({
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-            "volume": "sum"
-        }).dropna()
-
-        agora = pd.Timestamp.now(tz="UTC")
-        inicio = agora.floor(f"{periodo}min")
-
-        df = df[df.index < inicio]
+    df = preparar_timeframe(
+        df_m1,
+        minutos
+    )
 
     if len(df) < 45:
         raise ValueError("Poucas velas completas")
 
     df["ema20"] = df["close"].ewm(
-        span=20, adjust=False
+        span=20,
+        adjust=False
     ).mean()
 
     df["ema40"] = df["close"].ewm(
-        span=40, adjust=False
+        span=40,
+        adjust=False
     ).mean()
 
-    df["rsi"] = calcular_rsi(df["close"])
+    df["rsi"] = calcular_rsi(
+        df["close"]
+    )
 
     ema12 = df["close"].ewm(
-        span=12, adjust=False
+        span=12,
+        adjust=False
     ).mean()
 
     ema26 = df["close"].ewm(
-        span=26, adjust=False
+        span=26,
+        adjust=False
     ).mean()
 
     df["macd"] = ema12 - ema26
 
     df["macd_signal"] = df["macd"].ewm(
-        span=9, adjust=False
+        span=9,
+        adjust=False
     ).mean()
 
     ultima = df.iloc[-1]
+    anterior = df.iloc[-2]
+
     compra = 0
     venda = 0
 
@@ -409,12 +407,24 @@ def analisar_ativo(nome, par, periodo):
     elif 32 <= ultima["rsi"] < 50:
         venda += 1
 
-    if ultima["close"] > df.iloc[-2]["close"]:
+    if ultima["close"] > anterior["close"]:
         compra += 1
-    elif ultima["close"] < df.iloc[-2]["close"]:
+    elif ultima["close"] < anterior["close"]:
         venda += 1
 
-    vela = identificar_vela(df)
+    padrao, direcao_vela = identificar_vela(df)
+
+    if padrao in [
+        "Engolfo de alta",
+        "Marubozu de alta"
+    ]:
+        compra += 1
+
+    elif padrao in [
+        "Engolfo de baixa",
+        "Marubozu de baixa"
+    ]:
+        venda += 1
 
     if compra > venda and compra >= 3:
         sinal = "COMPRA"
@@ -429,72 +439,86 @@ def analisar_ativo(nome, par, periodo):
         forca = max(compra, venda)
 
     return {
-        "Ativo": nome,
-        "Par": par,
-        "Sinal": sinal,
-        "Força": forca,
-        "RSI": round(float(ultima["rsi"]), 2),
-        "Preço da vela": float(ultima["close"]),
-        "Padrão": vela["Padrao"],
-        "AÇÃO DA VELA": vela["Acao"],
-        "Direção da vela": vela["Direcao"],
-        "Corpo": vela["Corpo"],
-        "Pavio": vela["Pavio"],
-        "Horário": ultima.name
+        "ativo": nome,
+        "par": par,
+        "sinal": sinal,
+        "forca": int(forca),
+        "compra": int(compra),
+        "venda": int(venda),
+        "rsi": round(float(ultima["rsi"]), 2),
+        "preco": preco_atual,
+        "fechamento": float(ultima["close"]),
+        "padrao": padrao,
+        "direcao_vela": direcao_vela,
+        "hora_vela": converter_horario(ultima.name)
     }
 
 
-# =====================================================
+# =========================================================
+# PRÓXIMO HORÁRIO DE ENTRADA
+# =========================================================
+
+def calcular_horario_entrada(hora_vela, minutos):
+    # O horário-alvo é a abertura imediatamente posterior
+    # à vela fechada que gerou o sinal.
+    return hora_vela + timedelta(minutes=minutos)
+
+
+# =========================================================
 # ESTADO DA SESSÃO
-# =====================================================
+# =========================================================
 
-if "sinais_monitorados" not in st.session_state:
-    st.session_state.sinais_monitorados = []
+if "monitor" not in st.session_state:
+    st.session_state.monitor = []
 
-if "ultimo_scanner" not in st.session_state:
-    st.session_state.ultimo_scanner = []
+if "historico" not in st.session_state:
+    st.session_state.historico = []
 
-if "historico_resultados" not in st.session_state:
-    st.session_state.historico_resultados = []
+if "contador_id" not in st.session_state:
+    st.session_state.contador_id = 0
 
-if "contador_sinal" not in st.session_state:
-    st.session_state.contador_sinal = 0
+if "periodo_monitor" not in st.session_state:
+    st.session_state.periodo_monitor = "M1"
+
+if "ultima_analise" not in st.session_state:
+    st.session_state.ultima_analise = None
 
 
-# =====================================================
-# SCANNER
-# =====================================================
+# =========================================================
+# SCANNER DE OPORTUNIDADES
+# =========================================================
 
 st.subheader("1. Scanner de oportunidades")
 
-periodo_escolhido = st.radio(
+periodo = st.radio(
     "Escolha o período:",
     ["M1", "M5", "M15"],
     horizontal=True
 )
 
-minutos = PERIODOS[periodo_escolhido]
+minutos = PERIODOS[periodo]
 
 if st.button(
-    "🔎 ANALISAR MERCADO",
+    "🔎 ANALISAR MERCADO E SELECIONAR TOP 3",
     type="primary",
     use_container_width=True
 ):
-
     resultados = []
     erros = []
 
     barra = st.progress(0)
-    status = st.empty()
+    mensagem = st.empty()
 
     for i, (nome, par) in enumerate(ATIVOS.items()):
-
-        status.write(f"Analisando {nome}...")
+        mensagem.write(f"Analisando {nome}...")
 
         try:
             resultado = analisar_ativo(
-                nome, par, minutos
+                nome,
+                par,
+                minutos
             )
+
             resultados.append(resultado)
 
         except Exception as erro:
@@ -502,402 +526,517 @@ if st.button(
 
         barra.progress((i + 1) / len(ATIVOS))
 
+        # Pequena pausa para evitar excesso de consultas.
+        time.sleep(0.25)
+
     barra.empty()
-    status.empty()
+    mensagem.empty()
 
     resultados.sort(
-        key=lambda x: x["Força"],
+        key=lambda x: (
+            x["forca"],
+            abs(x["compra"] - x["venda"])
+        ),
         reverse=True
     )
 
     melhores = resultados[:3]
 
-    st.session_state.ultimo_scanner = melhores
+    st.session_state.monitor = []
+    st.session_state.periodo_monitor = periodo
+    st.session_state.ultima_analise = agora_utc()
 
     for item in melhores:
+        st.session_state.contador_id += 1
 
-        if item["Sinal"] not in ["COMPRA", "VENDA"]:
-            continue
-
-        st.session_state.contador_sinal += 1
-
-        st.session_state.sinais_monitorados.append({
-            "ID": st.session_state.contador_sinal,
-            "Ativo": item["Ativo"],
-            "Par": item["Par"],
-            "Período": periodo_escolhido,
-            "Direção": item["Sinal"],
-            "Força": item["Força"],
-            "Padrão": item["Padrão"],
-            "Entrada": None,
-            "Preço atual": None,
-            "Horário de entrada": None,
-            "Vencimento": None,
-            "Status": "AGUARDANDO ENTRADA",
-            "Resultado": None
+        st.session_state.monitor.append({
+            "id": st.session_state.contador_id,
+            "ativo": item["ativo"],
+            "par": item["par"],
+            "periodo": periodo,
+            "minutos": minutos,
+            "direcao": item["sinal"],
+            "forca": item["forca"],
+            "rsi": item["rsi"],
+            "padrao": item["padrao"],
+            "direcao_vela": item["direcao_vela"],
+            "preco": item["preco"],
+            "status": "AGUARDAR",
+            "mensagem": "Aguardando leitura de confirmação",
+            "entrada_programada": None,
+            "hora_vela_sinal": None,
+            "ultima_vela_processada": None,
+            "entrada": None,
+            "preco_entrada": None,
+            "vencimento": None,
+            "ultimo_poll": 0,
+            "resultado": None,
+            "preco_final": None
         })
 
-    st.success("Análise concluída.")
-
     if erros:
-        with st.expander("Avisos de consulta"):
+        with st.expander("Avisos da consulta"):
             for erro in erros:
                 st.write(erro)
 
+    st.success(
+        f"{len(melhores)} ativos selecionados. "
+        "Acompanhamento automático iniciado."
+    )
 
-# =====================================================
-# RESULTADO DO SCANNER - CARTÕES
-# =====================================================
+    st.rerun()
 
-st.subheader("2. Melhores ativos encontrados")
 
-if st.session_state.ultimo_scanner:
+# =========================================================
+# MOTOR DE ACOMPANHAMENTO DE CADA ATIVO
+# =========================================================
 
-    for item in st.session_state.ultimo_scanner:
+def atualizar_sinal(item):
+    agora = agora_utc()
+    minutos = item["minutos"]
+
+    analise = analisar_ativo(
+        item["ativo"],
+        item["par"],
+        minutos
+    )
+
+    item["preco"] = analise["preco"]
+    item["rsi"] = analise["rsi"]
+    item["padrao"] = analise["padrao"]
+    item["direcao_vela"] = analise["direcao_vela"]
+    item["forca"] = analise["forca"]
+
+    sinal_atual = analise["sinal"]
+    hora_vela = analise["hora_vela"]
+
+    # -----------------------------------------------------
+    # SINAL JÁ EM OPERAÇÃO
+    # -----------------------------------------------------
+
+    if item["status"] == "EM OPERAÇÃO":
+        if agora >= item["vencimento"]:
+            entrada = item["preco_entrada"]
+            saida = item["preco"]
+
+            if entrada <= 0:
+                item["status"] = "FINALIZADO"
+                item["resultado"] = "SEM DADOS"
+                item["mensagem"] = "Preço de entrada inválido."
+                return
+
+            if item["direcao"] == "COMPRA":
+                variacao = (saida - entrada) / entrada * 100
+            else:
+                variacao = (entrada - saida) / entrada * 100
+
+            if variacao > 0:
+                resultado = "WIN"
+            elif variacao < 0:
+                resultado = "LOSS"
+            else:
+                resultado = "EMPATE"
+
+            item["resultado"] = resultado
+            item["preco_final"] = saida
+            item["variacao"] = round(variacao, 5)
+            item["status"] = "FINALIZADO"
+            item["mensagem"] = "Leitura finalizada."
+
+            st.session_state.historico.append({
+                "ativo": item["ativo"],
+                "periodo": item["periodo"],
+                "direcao": item["direcao"],
+                "entrada": entrada,
+                "saida": saida,
+                "variacao": round(variacao, 5),
+                "resultado": resultado,
+                "horario": horario_br(agora)
+            })
+
+        return
+
+    # -----------------------------------------------------
+    # NÃO REABRE SINAIS FINALIZADOS
+    # -----------------------------------------------------
+
+    if item["status"] == "FINALIZADO":
+        return
+
+    # -----------------------------------------------------
+    # SINAL JÁ PROGRAMADO
+    # -----------------------------------------------------
+
+    if item["status"] == "ENTRADA PROGRAMADA":
+        if sinal_atual != item["direcao"]:
+            item["status"] = "AGUARDAR"
+            item["mensagem"] = (
+                "Confirmação mudou. "
+                "Oportunidade cancelada; nova leitura em andamento."
+            )
+            item["entrada_programada"] = None
+            item["hora_vela_sinal"] = None
+            item["ultima_vela_processada"] = hora_vela
+            return
+
+        # Não aceita uma vela diferente da que originou o sinal.
+        if hora_vela != item["hora_vela_sinal"]:
+            item["status"] = "AGUARDAR"
+            item["mensagem"] = (
+                "Nova vela fechada. Reiniciando a confirmação."
+            )
+            item["entrada_programada"] = None
+            item["hora_vela_sinal"] = None
+            item["ultima_vela_processada"] = hora_vela
+            return
+
+        programada = item["entrada_programada"]
+        atraso = (agora - programada).total_seconds()
+
+        if atraso < 0:
+            item["mensagem"] = "Aguardando a abertura programada."
+            return
+
+        if atraso > TOLERANCIA_ENTRADA_SEGUNDOS:
+            item["status"] = "AGUARDAR"
+            item["mensagem"] = (
+                "ENTRADA PERDIDA. Horário passou; "
+                "não entrar atrasado. Aguardando novo sinal."
+            )
+            item["ultima_vela_processada"] = hora_vela
+            item["entrada_programada"] = None
+            item["hora_vela_sinal"] = None
+            return
+
+        # Revalidação final da direção.
+        if sinal_atual != item["direcao"]:
+            item["status"] = "AGUARDAR"
+            item["mensagem"] = (
+                "Confirmação não permaneceu válida. "
+                "Aguardando nova oportunidade."
+            )
+            item["ultima_vela_processada"] = hora_vela
+            item["entrada_programada"] = None
+            item["hora_vela_sinal"] = None
+            return
+
+        # Registra a referência de entrada.
+        item["entrada"] = agora
+        item["preco_entrada"] = item["preco"]
+        item["vencimento"] = (
+            programada + timedelta(minutes=minutos)
+        )
+        item["status"] = "EM OPERAÇÃO"
+        item["mensagem"] = (
+            "Entrada confirmada pelo sistema. "
+            "Acompanhando até o fim do período."
+        )
+        return
+
+    # -----------------------------------------------------
+    # AGUARDANDO UM NOVO SINAL
+    # -----------------------------------------------------
+
+    if item["status"] == "AGUARDAR":
+        if hora_vela == item["ultima_vela_processada"]:
+            return
+
+        if sinal_atual not in ["COMPRA", "VENDA"]:
+            item["direcao"] = "AGUARDAR"
+            item["mensagem"] = (
+                "Sem confirmação suficiente. "
+                "Analisando a próxima vela."
+            )
+            item["ultima_vela_processada"] = hora_vela
+            return
+
+        programada = calcular_horario_entrada(
+            hora_vela,
+            minutos
+        )
+
+        atraso = (agora - programada).total_seconds()
+
+        # Se a abertura seguinte já passou, não sugere entrada atrasada.
+        if atraso > TOLERANCIA_ENTRADA_SEGUNDOS:
+            item["direcao"] = sinal_atual
+            item["status"] = "AGUARDAR"
+            item["mensagem"] = (
+                "O horário da próxima abertura já passou. "
+                "Esperando uma nova vela fechada."
+            )
+            item["ultima_vela_processada"] = hora_vela
+            return
+
+        item["direcao"] = sinal_atual
+        item["entrada_programada"] = programada
+        item["hora_vela_sinal"] = hora_vela
+        item["status"] = "ENTRADA PROGRAMADA"
+        item["mensagem"] = (
+            "Sinal identificado em vela fechada. "
+            "Aguardando a abertura programada."
+        )
+
+        return
+
+
+# =========================================================
+# MONITOR VISUAL
+# =========================================================
+
+st.divider()
+st.subheader("2. Acompanhamento automático")
+
+st.caption(
+    "Os três ativos selecionados são acompanhados automaticamente. "
+    "O monitor consulta cada ativo em intervalos de aproximadamente "
+    "8 segundos enquanto a página estiver aberta."
+)
+
+
+@st.fragment(run_every=f"{INTERVALO_ATUALIZACAO}s")
+def monitor_automatico():
+
+    if not st.session_state.monitor:
+        st.info(
+            "Clique em ANALISAR MERCADO para selecionar os três ativos."
+        )
+        return
+
+    for item in st.session_state.monitor:
+
+        if item["status"] == "FINALIZADO":
+            continue
+
+        if (
+            time.time() - item["ultimo_poll"]
+            >= INTERVALO_CONSULTA_ATIVO
+        ):
+            try:
+                atualizar_sinal(item)
+                item["ultimo_poll"] = time.time()
+
+            except Exception as erro:
+                item["mensagem"] = (
+                    f"Falha na consulta. Nova tentativa automática: {erro}"
+                )
+
+    for item in st.session_state.monitor:
 
         with st.container(border=True):
 
             topo = st.columns([2, 1])
-            topo[0].markdown(f"### {item['Ativo']}")
-            topo[1].metric("Força", item["Força"])
 
-            if item["Sinal"] == "COMPRA":
-                st.success("🟢 COMPRA")
-            elif item["Sinal"] == "VENDA":
-                st.error("🔴 VENDA")
+            topo[0].markdown(f"### {item['ativo']}")
+            topo[1].markdown(f"**{item['periodo']}**")
+
+            status = item["status"]
+
+            if status == "ENTRADA PROGRAMADA":
+                st.info(
+                    f"⏳ ENTRADA PROGRAMADA — {item['direcao']}"
+                )
+
+            elif status == "EM OPERAÇÃO":
+                st.success(
+                    f"🟢 EM OPERAÇÃO — {item['direcao']}"
+                )
+
+            elif status == "FINALIZADO":
+                if item["resultado"] == "WIN":
+                    st.success("WIN — leitura finalizada")
+                elif item["resultado"] == "LOSS":
+                    st.error("LOSS — leitura finalizada")
+                else:
+                    st.warning(
+                        f"Resultado: {item['resultado']}"
+                    )
+
             else:
-                st.warning("🟡 AGUARDAR")
+                st.warning("AGUARDAR — buscando confirmação")
 
             c1, c2 = st.columns(2)
 
-            c1.markdown(f"**Timeframe:** {periodo_escolhido}")
-            c2.markdown(f"**RSI:** {item['RSI']}")
+            c1.metric(
+                "Preço atual",
+                f"{item['preco']:.8f}"
+            )
 
-            st.markdown(f"**Padrão:** {item['Padrão']}")
-            st.markdown(f"**Ação da vela:** {item['AÇÃO DA VELA']}")
+            c2.metric(
+                "Força do sinal",
+                item["forca"]
+            )
 
             c3, c4 = st.columns(2)
 
-            c3.markdown(f"**Direção:** {item['Direção da vela']}")
+            c3.markdown(f"**RSI:** {item['rsi']}")
             c4.markdown(
-                f"**Corpo / pavio:** {item['Corpo']} / {item['Pavio']}"
+                f"**Direção da vela:** {item['direcao_vela']}"
             )
 
-            st.caption(
-                f"Preço de fechamento da vela: {item['Preço da vela']:.8f}"
+            st.markdown(
+                f"**Padrão identificado:** {item['padrao']}"
             )
 
-else:
-    st.info("Clique em ANALISAR MERCADO.")
+            if item["status"] == "ENTRADA PROGRAMADA":
+                programada = item["entrada_programada"]
+
+                st.markdown(
+                    f"**Horário de entrada:** "
+                    f"{horario_br(programada)} — Brasília"
+                )
+
+                restante = segundos_restantes(programada)
+
+                st.info(
+                    f"⏱️ Tempo até a abertura: "
+                    f"{restante // 60:02d}:{restante % 60:02d}"
+                )
+
+            if item["status"] == "EM OPERAÇÃO":
+                st.markdown(
+                    f"**Entrada registrada:** "
+                    f"{horario_br(item['entrada'])} — Brasília"
+                )
+
+                st.markdown(
+                    f"**Preço de referência da entrada:** "
+                    f"{item['preco_entrada']:.8f}"
+                )
+
+                st.markdown(
+                    f"**Horário previsto de finalização:** "
+                    f"{horario_br(item['vencimento'])} — Brasília"
+                )
+
+                restante = segundos_restantes(item["vencimento"])
+
+                st.info(
+                    f"⏱️ Tempo restante: "
+                    f"{restante // 60:02d}:{restante % 60:02d}"
+                )
+
+            if item["status"] == "FINALIZADO":
+                if item.get("preco_final") is not None:
+                    st.markdown(
+                        f"**Preço final:** {item['preco_final']:.8f}"
+                    )
+
+                if item.get("variacao") is not None:
+                    st.markdown(
+                        f"**Variação teórica:** "
+                        f"{item['variacao']:.5f}%"
+                    )
+
+            st.caption(item["mensagem"])
 
 
-# =====================================================
-# REGISTRAR ENTRADA
-# =====================================================
+monitor_automatico()
+
+
+# =========================================================
+# HISTÓRICO
+# =========================================================
 
 st.divider()
-st.subheader("3. Iniciar acompanhamento")
+st.subheader("3. Histórico de resultados")
 
-pendentes = [
-    s for s in st.session_state.sinais_monitorados
-    if s["Status"] == "AGUARDANDO ENTRADA"
-]
+if st.session_state.historico:
 
-if pendentes:
-
-    opcoes = {
-        f'{s["ID"]} | {s["Ativo"]} | {s["Período"]} | {s["Direção"]}': s["ID"]
-        for s in pendentes
-    }
-
-    escolha = st.selectbox(
-        "Selecione o sinal:",
-        list(opcoes.keys())
-    )
-
-    if st.button(
-        "▶️ INICIAR ACOMPANHAMENTO",
-        use_container_width=True
-    ):
-
-        sinal_id = opcoes[escolha]
-
-        sinal = next(
-            s for s in st.session_state.sinais_monitorados
-            if s["ID"] == sinal_id
-        )
-
-        try:
-
-            precos = buscar_precos(
-                list(ATIVOS.values())
-            )
-
-            preco = obter_preco(
-                precos,
-                sinal["Par"]
-            )
-
-            if preco is None:
-                st.error(
-                    f'Preço não localizado para {sinal["Ativo"]}.'
-                )
-
-            else:
-
-                agora = datetime.now(timezone.utc)
-
-                sinal["Entrada"] = preco
-                sinal["Preço atual"] = preco
-                sinal["Horário de entrada"] = agora
-
-                sinal["Vencimento"] = agora + timedelta(
-                    minutes=PERIODOS[sinal["Período"]]
-                )
-
-                sinal["Status"] = "EM ACOMPANHAMENTO"
-
-                st.success(
-                    f'Acompanhamento iniciado: {sinal["Ativo"]}'
-                )
-
-                st.rerun()
-
-        except Exception as erro:
-            st.error(f"Erro ao consultar preço: {erro}")
-
-else:
-    st.info("Nenhum sinal aguardando entrada.")
-
-
-# =====================================================
-# MONITOR AUTOMÁTICO - CARTÕES
-# =====================================================
-
-st.divider()
-st.subheader("4. Monitoramento dos sinais")
-
-st.caption(
-    "Atualização a cada 5 segundos enquanto a página estiver aberta."
-)
-
-
-@st.fragment(run_every="5s")
-def monitorar_sinais():
-
-    em_andamento = [
-        s for s in st.session_state.sinais_monitorados
-        if s["Status"] == "EM ACOMPANHAMENTO"
-    ]
-
-    if not em_andamento:
-        st.info("Nenhum sinal em acompanhamento.")
-        return
-
-    try:
-
-        pares = list(set(
-            s["Par"] for s in em_andamento
-        ))
-
-        precos = buscar_precos(pares)
-
-        agora = datetime.now(timezone.utc)
-
-        for sinal in em_andamento:
-
-            preco = obter_preco(
-                precos,
-                sinal["Par"]
-            )
-
-            if preco is None:
-                continue
-
-            sinal["Preço atual"] = preco
-
-            if agora >= sinal["Vencimento"]:
-
-                entrada = sinal["Entrada"]
-
-                if sinal["Direção"] == "COMPRA":
-                    variacao = preco - entrada
-                else:
-                    variacao = entrada - preco
-
-                percentual = variacao / entrada * 100
-
-                if percentual > 0:
-                    resultado = "WIN"
-                elif percentual < 0:
-                    resultado = "LOSS"
-                else:
-                    resultado = "EMPATE"
-
-                sinal["Resultado"] = resultado
-                sinal["Preço final"] = preco
-                sinal["Variação (%)"] = round(
-                    percentual, 5
-                )
-                sinal["Horário final"] = agora
-                sinal["Status"] = "FINALIZADO"
-
-                st.session_state.historico_resultados.append({
-                    "ID": sinal["ID"],
-                    "Ativo": sinal["Ativo"],
-                    "Período": sinal["Período"],
-                    "Direção": sinal["Direção"],
-                    "Entrada": entrada,
-                    "Saída": preco,
-                    "Variação (%)": round(
-                        percentual, 5
-                    ),
-                    "Resultado": resultado
-                })
-
-        em_andamento = [
-            s for s in st.session_state.sinais_monitorados
-            if s["Status"] == "EM ACOMPANHAMENTO"
-        ]
-
-        if em_andamento:
-
-            for sinal in em_andamento:
-
-                restante = max(
-                    0,
-                    int(
-                        (
-                            sinal["Vencimento"] - agora
-                        ).total_seconds()
-                    )
-                )
-
-                tempo = (
-                    f"{restante // 60:02d}:"
-                    f"{restante % 60:02d}"
-                )
-
-                with st.container(border=True):
-
-                    topo = st.columns([2, 1])
-
-                    topo[0].markdown(f"### {sinal['Ativo']}")
-
-                    topo[1].markdown(
-                        f"**{sinal['Período']} · {sinal['Direção']}**"
-                    )
-
-                    c1, c2 = st.columns(2)
-
-                    c1.metric(
-                        "Preço de entrada",
-                        f"{sinal['Entrada']:.8f}"
-                    )
-
-                    c2.metric(
-                        "Preço atual",
-                        f"{sinal['Preço atual']:.8f}"
-                    )
-
-                    st.info(
-                        f"⏱️ Tempo restante: **{tempo}**"
-                    )
-
-        else:
-            st.success("Todos os sinais foram finalizados.")
-
-    except Exception as erro:
-        st.warning(f"Falha na atualização: {erro}")
-
-
-monitorar_sinais()
-
-
-# =====================================================
-# HISTÓRICO - CARTÕES
-# =====================================================
-
-st.divider()
-st.subheader("5. Histórico de resultados")
-
-if st.session_state.historico_resultados:
-
-    historico = pd.DataFrame(
-        st.session_state.historico_resultados
-    )
+    historico = st.session_state.historico
 
     total = len(historico)
 
-    wins = len(
-        historico[historico["Resultado"] == "WIN"]
+    wins = sum(
+        1 for x in historico
+        if x["resultado"] == "WIN"
     )
 
-    losses = len(
-        historico[historico["Resultado"] == "LOSS"]
+    losses = sum(
+        1 for x in historico
+        if x["resultado"] == "LOSS"
     )
 
-    empates = len(
-        historico[historico["Resultado"] == "EMPATE"]
+    empates = sum(
+        1 for x in historico
+        if x["resultado"] == "EMPATE"
     )
 
     taxa = wins / total * 100 if total else 0
 
     st.markdown(
-        f"**Operações:** {total} · **WIN:** {wins} · "
-        f"**LOSS:** {losses} · **EMPATE:** {empates}"
+        f"**Operações:** {total} · "
+        f"**WIN:** {wins} · "
+        f"**LOSS:** {losses} · "
+        f"**EMPATE:** {empates}"
     )
 
-    st.metric("Taxa de WIN", f"{taxa:.1f}%")
+    st.metric(
+        "Taxa de WIN teórica",
+        f"{taxa:.1f}%"
+    )
 
-    for item in reversed(st.session_state.historico_resultados):
+    for item in reversed(historico):
 
         with st.container(border=True):
 
             topo = st.columns([2, 1])
 
             topo[0].markdown(
-                f"**{item['Ativo']} · {item['Período']}**"
+                f"**{item['ativo']} · {item['periodo']}**"
             )
 
-            if item["Resultado"] == "WIN":
+            if item["resultado"] == "WIN":
                 topo[1].success("WIN")
-            elif item["Resultado"] == "LOSS":
+            elif item["resultado"] == "LOSS":
                 topo[1].error("LOSS")
             else:
                 topo[1].warning("EMPATE")
 
             st.caption(
-                f"{item['Direção']} · Entrada: {item['Entrada']:.8f} · "
-                f"Saída: {item['Saída']:.8f}"
+                f"{item['direcao']} · "
+                f"Entrada: {item['entrada']:.8f} · "
+                f"Saída: {item['saida']:.8f}"
             )
 
             st.caption(
-                f"Variação: {item['Variação (%)']:.5f}%"
+                f"Variação: {item['variacao']:.5f}% · "
+                f"Horário: {item['horario']}"
             )
 
 else:
-    st.info("Nenhum resultado finalizado ainda.")
+    st.info("Nenhum resultado finalizado nesta sessão.")
 
 
-# =====================================================
-# AVISOS
-# =====================================================
+# =========================================================
+# AVISOS E LIMITAÇÕES
+# =========================================================
 
 st.divider()
 
 st.warning(
-    "Dados da Kraken: mercado cripto, não cotações OTC. "
-    "Os resultados são simulações direcionais e não "
-    "operações executadas em corretora."
+    "A fonte de dados é a Kraken, mercado de criptomoedas. "
+    "Não são cotações OTC da sua corretora."
 )
 
 st.caption(
-    "Os padrões são identificados em velas fechadas. "
-    "Um padrão isolado não garante reversão ou continuidade."
+    "O horário programado é calculado a partir da última vela fechada. "
+    "A API, a conexão e a corretora podem apresentar atrasos. "
+    "O sistema não garante execução no segundo indicado."
 )
 
 st.caption(
-    "Os registros ficam na sessão atual e podem ser "
-    "perdidos ao fechar a página ou reiniciar o aplicativo."
+    "Os resultados WIN/LOSS são simulações pela variação de preço. "
+    "Não consideram payout, spread, slippage, latência ou regras "
+    "da corretora."
+)
+
+st.caption(
+    "O aplicativo não envia ordens de compra ou venda. "
+    "O acompanhamento depende de a página permanecer aberta."
+)
+
+st.caption(
+    "Sinais e histórico ficam na sessão atual e podem ser perdidos "
+    "ao reiniciar o aplicativo."
 )
