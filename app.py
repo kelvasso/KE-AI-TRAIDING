@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ============================================================
-# KE AI TRADING 7.4
+# KE AI TRADING 7.5
 # Leitura de estrutura + padrões + acompanhamento persistente
 # Dados: Kraken spot (não OTC). Apenas simulação, sem ordens.
 # ============================================================
@@ -25,7 +25,7 @@ div.stButton > button {width:100%; min-height:42px; border-radius:10px;}
 """, unsafe_allow_html=True)
 
 st.title("📊 KE AI TRADING")
-st.caption("Versão 7.4 | Previsão da próxima vela com leitura histórica e ao vivo")
+st.caption("Versão 7.5 | Previsão ao vivo, cronômetro corrigido e WIN/LOSS em tempo real")
 
 BASE_URL = "https://api.kraken.com/0/public"
 WS_URL = "wss://ws.kraken.com/v2"
@@ -121,6 +121,17 @@ def tick_age(tick):
 
 def period_start(dt, minutes):
     return pd.Timestamp(dt).floor(f"{minutes}min").to_pydatetime()
+
+
+def candle_close_time(dt, minutes):
+    """Próximo limite exato do timeframe, calculado pelo relógio UTC."""
+    duration = int(minutes) * 60
+    next_epoch = (int(dt.timestamp()) // duration + 1) * duration
+    return datetime.fromtimestamp(next_epoch, tz=timezone.utc)
+
+def seconds_remaining(target, now=None):
+    now = now or utcnow()
+    return max(0, int(np.ceil((target - now).total_seconds())))
 
 # -------------------- Histórico e candles --------------------
 @st.cache_data(ttl=20, show_spinner=False)
@@ -733,7 +744,7 @@ else:
 
 st.caption("Os ativos selecionados ficam fixos. Uma operação aberta não é substituída pelo scanner.")
 
-@st.fragment(run_every=1)
+@st.fragment(run_every="1s")
 def live_monitor():
     items = st.session_state.get("monitor", [])
     if not items:
@@ -755,9 +766,8 @@ def live_monitor():
             analysis = item.get("last_analysis", {})
             live = item.get("live_price", analysis.get("price"))
             now_local = utcnow()
-            candle_open = period_start(now_local, item["minutes"])
-            candle_close = candle_open + timedelta(minutes=item["minutes"])
-            candle_seconds = max(0, int((candle_close-now_local).total_seconds()))
+            candle_close = candle_close_time(now_local, item["minutes"])
+            candle_seconds = seconds_remaining(candle_close, now_local)
 
             if status in ("SINAL FIXADO", "ARMADO"):
                 planned = item.get("planned_open")
@@ -793,14 +803,27 @@ def live_monitor():
                 st.write(f"**Direção fixada:** {item['direction']}")
                 st.write(f"**Entrada registrada:** {br_time(item['entry_time'])} | **Preço:** {item['entry_price']:.8f}")
                 st.write(f"**Horário previsto de encerramento:** {br_time(item['expiry'])}")
-                remain = max(0, int((item['expiry']-utcnow()).total_seconds()))
+                remain = seconds_remaining(item['expiry'])
                 st.progress(min(1.0, max(0.0, 1-remain/(item['minutes']*60))))
                 st.metric("Contagem regressiva para encerrar a operação", f"{remain//60:02d}:{remain%60:02d}")
-                if live is not None and item.get("entry_price"):
-                    live_variation = ((float(live)-item['entry_price'])/item['entry_price']*100*(1 if item['direction']=='COMPRA' else -1))
-                    st.write(f"**Variação desde a entrada:** {live_variation:.5f}%")
+
+                # Resultado flutuante calculado apenas com tick recente da Kraken.
+                live_tick, live_connected, live_msg = get_tick(item["pair"])
+                if (live_tick and live_connected and tick_age(live_tick) <= MAX_TICK_AGE
+                        and item.get("entry_price")):
+                    live = float(live_tick["price"])
+                    item["live_price"] = live
+                    live_variation = ((live-item['entry_price'])/item['entry_price']*100*
+                                      (1 if item['direction']=='COMPRA' else -1))
+                    if live_variation > 0:
+                        st.success(f"🟢 WIN AO VIVO  |  +{live_variation:.5f}%")
+                    elif live_variation < 0:
+                        st.error(f"🔴 LOSS AO VIVO  |  {live_variation:.5f}%")
+                    else:
+                        st.info("⚪ EMPATE AO VIVO  |  0.00000%")
+                    st.caption("Resultado flutuante da simulação; só será definitivo no encerramento da vela.")
                 else:
-                    st.write("**Variação desde a entrada:** aguardando cotação atualizada")
+                    st.warning("Aguardando cotação recente para calcular WIN/LOSS ao vivo.")
             if status == "FINALIZADO":
                 st.write(f"**Resultado:** {item['result']} | **Variação:** {item.get('variation',0):.5f}%")
             st.caption(item.get("message",""))
