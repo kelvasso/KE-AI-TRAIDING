@@ -10,9 +10,9 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ============================================================
-# KE AI TRADING 7.5
+# KE AI TRADING 8.0
 # Leitura de estrutura + padrões + acompanhamento persistente
-# Dados: Kraken spot (não OTC). Apenas simulação, sem ordens.
+# Cripto: Kraken spot. OTC: exige fonte própria da corretora. Apenas simulação, sem ordens.
 # ============================================================
 
 st.set_page_config(page_title="KE AI TRADING", page_icon="📊", layout="centered")
@@ -25,7 +25,7 @@ div.stButton > button {width:100%; min-height:42px; border-radius:10px;}
 """, unsafe_allow_html=True)
 
 st.title("📊 KE AI TRADING")
-st.caption("Versão 7.5 | Previsão ao vivo, cronômetro corrigido e WIN/LOSS em tempo real")
+st.caption("Versão 8.0 | Leitura contextual, filtro de mercado e validação econômica")
 
 BASE_URL = "https://api.kraken.com/0/public"
 WS_URL = "wss://ws.kraken.com/v2"
@@ -38,6 +38,7 @@ ATIVOS = {
 }
 PERIODOS = {"M1": 1, "M5": 5, "M15": 15}
 MAX_TICK_AGE = 8.0
+PAYOUT = 0.90  # lucro líquido por unidade arriscada, informado pelo usuário
 JANELA_ARMAR_MIN = 2.0
 JANELA_ARMAR_MAX = 8.0
 
@@ -358,6 +359,165 @@ def analyze(df):
         "reasons": reasons[-5:], "closed_candle": x.index[-1].to_pydatetime()
     }
 
+
+# -------------------- Motor contextual v8.0 --------------------
+def analyze_v8(df):
+    """
+    Estratégia conservadora:
+    - classifica regime antes de procurar entrada;
+    - prioriza continuação após recuo em tendência;
+    - só aceita reversão junto a suporte/resistência e com rejeição;
+    - evita lateralização e entradas muito esticadas.
+    Score é alinhamento técnico, não probabilidade.
+    """
+    if len(df) < 40:
+        raise ValueError("Histórico insuficiente para a leitura contextual v8.0")
+
+    x = df.copy()
+    close = x.close.astype(float)
+    high = x.high.astype(float)
+    low = x.low.astype(float)
+    opn = x.open.astype(float)
+
+    x["ema20"] = close.ewm(span=20, adjust=False).mean()
+    x["ema50"] = close.ewm(span=50, adjust=False).mean()
+    x["rsi"] = rsi(close)
+
+    prev_close = close.shift(1)
+    tr = pd.concat([
+        high-low, (high-prev_close).abs(), (low-prev_close).abs()
+    ], axis=1).max(axis=1)
+    x["atr"] = tr.rolling(14).mean()
+
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0), index=x.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0), index=x.index)
+    atr14 = x["atr"].replace(0, np.nan)
+    plus_di = 100 * plus_dm.ewm(alpha=1/14, adjust=False).mean() / atr14
+    minus_di = 100 * minus_dm.ewm(alpha=1/14, adjust=False).mean() / atr14
+    dx = 100 * (plus_di-minus_di).abs() / (plus_di+minus_di).replace(0, np.nan)
+    adx = dx.ewm(alpha=1/14, adjust=False).mean()
+
+    last = x.iloc[-1]
+    prev = x.iloc[-2]
+    atr_value = float(last.atr) if pd.notna(last.atr) else 0.0
+    price = float(last.close)
+    if atr_value <= 0 or price <= 0:
+        raise ValueError("ATR indisponível para filtrar volatilidade")
+
+    structure, structure_score = market_structure(x)
+    pattern, pattern_dir, pattern_score = detect_candles(x)
+    body, upper, lower = candle_shape(last)
+    close_pos = (float(last.close)-float(last.low))/max(float(last.high)-float(last.low), 1e-12)
+    adx_value = float(adx.iloc[-1]) if pd.notna(adx.iloc[-1]) else 0.0
+    rsi_value = float(last.rsi)
+
+    ema_gap_atr = abs(float(last.ema20)-float(last.ema50))/atr_value
+    dist_ema_atr = abs(price-float(last.ema20))/atr_value
+    ema20_slope = (float(last.ema20)-float(x.ema20.iloc[-6]))/atr_value
+    trend_up = (last.ema20 > last.ema50 and ema20_slope > 0.08 and
+                price > last.ema50 and structure_score >= 1)
+    trend_down = (last.ema20 < last.ema50 and ema20_slope < -0.08 and
+                  price < last.ema50 and structure_score <= -1)
+
+    recent = x.iloc[-20:-1]
+    support = float(recent.low.min())
+    resistance = float(recent.high.max())
+    near_support = (price-support)/price <= 0.0035
+    near_resistance = (resistance-price)/price <= 0.0035
+    sideways = adx_value < 15 and ema_gap_atr < 0.35
+    overextended = dist_ema_atr > 1.8
+
+    buy = sell = 0
+    reasons = []
+    setup = "Sem configuração válida"
+
+    # Continuação: tendência definida + recuo próximo da EMA20 + retomada.
+    if not sideways and not overextended and trend_up:
+        if (float(last.low) <= float(last.ema20) + 0.25*atr_value and
+            price > float(last.ema20) and close_pos >= 0.62 and
+            body >= 0.30 and 48 <= rsi_value <= 69):
+            buy = 6
+            setup = "Retomada de alta após recuo"
+            reasons += ["Tendência de alta confirmada", "Recuo e retomada acima da EMA20",
+                        "Fechamento comprador com RSI não extremo"]
+            if pattern_dir == "ALTA":
+                buy += min(2, pattern_score)
+                reasons.append(pattern)
+
+    if not sideways and not overextended and trend_down:
+        if (float(last.high) >= float(last.ema20) - 0.25*atr_value and
+            price < float(last.ema20) and close_pos <= 0.38 and
+            body >= 0.30 and 31 <= rsi_value <= 52):
+            sell = 6
+            setup = "Retomada de baixa após repique"
+            reasons += ["Tendência de baixa confirmada", "Repique rejeitado abaixo da EMA20",
+                        "Fechamento vendedor com RSI não extremo"]
+            if pattern_dir == "BAIXA":
+                sell += min(2, pattern_score)
+                reasons.append(pattern)
+
+    # Reversões só contam em extremo local, com rejeição clara e padrão na direção.
+    if buy == 0 and not sideways and near_support and lower >= 0.45 and close_pos >= 0.65:
+        if pattern_dir == "ALTA" and body >= 0.12:
+            buy = 6 + min(2, pattern_score)
+            setup = "Reversão confirmada em suporte"
+            reasons += ["Preço próximo do suporte recente", "Pavio inferior indica rejeição",
+                        f"Padrão de reversão: {pattern}"]
+
+    if sell == 0 and not sideways and near_resistance and upper >= 0.45 and close_pos <= 0.35:
+        if pattern_dir == "BAIXA" and body >= 0.12:
+            sell = 6 + min(2, pattern_score)
+            setup = "Reversão confirmada em resistência"
+            reasons += ["Preço próximo da resistência recente", "Pavio superior indica rejeição",
+                        f"Padrão de reversão: {pattern}"]
+
+    # Rompimento só é aceito com fechamento para além da faixa e ADX ativo.
+    prior_high = float(x.high.iloc[-21:-1].max())
+    prior_low = float(x.low.iloc[-21:-1].min())
+    if buy == 0 and not sideways and adx_value >= 20 and price > prior_high and body >= 0.55 and close_pos >= 0.78:
+        buy = 6
+        setup = "Rompimento de resistência confirmado"
+        reasons += ["Fechamento acima da máxima da faixa", "ADX confirma força do movimento"]
+    if sell == 0 and not sideways and adx_value >= 20 and price < prior_low and body >= 0.55 and close_pos <= 0.22:
+        sell = 6
+        setup = "Rompimento de suporte confirmado"
+        reasons += ["Fechamento abaixo da mínima da faixa", "ADX confirma força do movimento"]
+
+    if sideways:
+        reasons.append("Mercado lateral: entradas bloqueadas")
+    elif overextended and buy == 0 and sell == 0:
+        reasons.append("Preço distante da EMA20: evitar entrada atrasada")
+    elif buy == 0 and sell == 0:
+        reasons.append("Não houve confirmação suficiente do setup")
+
+    if buy >= 6 and buy > sell:
+        signal_name = "COMPRA"
+        alignment = min(95, 70 + (buy-6)*8)
+    elif sell >= 6 and sell > buy:
+        signal_name = "VENDA"
+        alignment = min(95, 70 + (sell-6)*8)
+    else:
+        signal_name = "AGUARDAR"
+        alignment = 0 if sideways else min(49, int(max(buy, sell)*7))
+
+    label = ("Fraco" if alignment < 40 else "Moderado" if alignment < 60 else
+             "Bom" if alignment < 75 else "Forte" if alignment < 90 else "Muito forte")
+    regime = ("Lateral" if sideways else "Tendência de alta" if trend_up else
+              "Tendência de baixa" if trend_down else "Transição/indefinido")
+
+    return {
+        "signal": signal_name, "buy": int(buy), "sell": int(sell),
+        "confidence": int(alignment), "alignment_label": label,
+        "structure": structure, "regime": regime, "setup": setup,
+        "pattern": pattern, "pattern_dir": pattern_dir,
+        "rsi": round(rsi_value, 1), "adx": round(adx_value, 1),
+        "atr": atr_value, "support": support, "resistance": resistance,
+        "price": price, "reasons": reasons[-6:],
+        "closed_candle": x.index[-1].to_pydatetime()
+    }
+
 # -------------------- Previsão da próxima vela com vela em formação --------------------
 def get_live_timeframe_candle(m1, minutes):
     """Retorna OHLC da vela do timeframe que ainda está em formação."""
@@ -379,7 +539,7 @@ def get_live_timeframe_candle(m1, minutes):
 
 def analyze_next_candle(closed_df, live_candle):
     """Combina estrutura/indicadores históricos com a vela atual ainda aberta."""
-    base = analyze(closed_df)
+    base = analyze_v8(closed_df)
     if live_candle is None:
         base.update({
             "signal": "AGUARDAR",
@@ -405,47 +565,31 @@ def analyze_next_candle(closed_df, live_candle):
     sell = int(base["sell"])
     details = []
 
-    # A vela atual só ajusta a previsão; não é tratada como vela fechada.
-    if c > o and close_position >= 0.70 and body_ratio >= 0.35:
-        buy += 2
-        details.append("Vela atual com pressão compradora e fechamento próximo da máxima")
-    elif c < o and close_position <= 0.30 and body_ratio >= 0.35:
-        sell += 2
-        details.append("Vela atual com pressão vendedora e preço próximo da mínima")
-
-    if lower_ratio >= 0.45 and close_position >= 0.60:
-        buy += 1
-        details.append("Rejeição de preços baixos na vela em formação")
-    if upper_ratio >= 0.45 and close_position <= 0.40:
-        sell += 1
-        details.append("Rejeição de preços altos na vela em formação")
-
-    # Se a vela atual estiver contra a direção histórica, reduz a confiança.
-    if c < o:
-        buy = max(0, buy-1)
-    elif c > o:
-        sell = max(0, sell-1)
-
-    difference = buy-sell
-    if buy >= 7 and difference >= 3:
-        signal_name = "COMPRA"
-    elif sell >= 7 and difference <= -3:
-        signal_name = "VENDA"
+    # A vela em formação confirma ou invalida o setup histórico; não cria setup sozinha.
+    if base["signal"] == "COMPRA":
+        if c > o and close_position >= 0.68 and body_ratio >= 0.30:
+            buy += 1
+            details.append("Vela em formação confirma pressão compradora")
+        else:
+            buy = 0
+            details.append("Setup de compra ainda sem confirmação na vela atual")
+    elif base["signal"] == "VENDA":
+        if c < o and close_position <= 0.32 and body_ratio >= 0.30:
+            sell += 1
+            details.append("Vela em formação confirma pressão vendedora")
+        else:
+            sell = 0
+            details.append("Setup de venda ainda sem confirmação na vela atual")
     else:
-        signal_name = "AGUARDAR"
+        details.append("Sem setup contextual confirmado nas velas fechadas")
 
-    directional = max(buy, sell)
-    alignment = int(round(min(10, directional)*10))
-    if alignment < 40:
-        label = "Fraco"
-    elif alignment < 60:
-        label = "Moderado"
-    elif alignment < 75:
-        label = "Bom"
-    elif alignment < 90:
-        label = "Forte"
-    else:
-        label = "Muito forte"
+    signal_name = ("COMPRA" if buy >= 6 and buy > sell else
+                   "VENDA" if sell >= 6 and sell > buy else "AGUARDAR")
+
+    alignment = (min(95, int(base["confidence"]) + 5)
+                 if signal_name in ("COMPRA", "VENDA") else int(base["confidence"]))
+    label = ("Fraco" if alignment < 40 else "Moderado" if alignment < 60 else
+             "Bom" if alignment < 75 else "Forte" if alignment < 90 else "Muito forte")
 
     if c > o:
         live_desc = "Compradora" if close_position >= .60 else "Alta perdendo força / indecisão"
@@ -498,38 +642,50 @@ def fetch_backtest_ohlc(pair, interval):
     return df.set_index("time")[["open", "high", "low", "close", "volume"]].dropna().tail(720)
 
 
-def run_backtest(pair, minutes):
+def run_backtest(pair, minutes, payout=PAYOUT):
     candles = fetch_backtest_ohlc(pair, minutes)
-    # Remove candle final em formação.
     now_bucket = pd.Timestamp(utcnow()).floor(f"{minutes}min")
     candles = candles[candles.index < now_bucket]
     rows = []
-    # A decisão usa somente candles anteriores; entrada é abertura da próxima vela.
-    for i in range(45, len(candles)-1):
+    # Sinal após fechamento; entrada na abertura seguinte; saída no fechamento seguinte.
+    # Trades não se sobrepõem para não contar várias vezes o mesmo movimento.
+    i = 40
+    while i < len(candles)-1:
         sample = candles.iloc[:i+1]
         try:
-            result = analyze(sample)
+            result = analyze_v8(sample)
         except Exception:
+            i += 1
             continue
         if result["signal"] not in ("COMPRA", "VENDA"):
+            i += 1
             continue
-        entry = float(candles.iloc[i+1]["open"])
-        exit_price = float(candles.iloc[i+1]["close"])
+        entry_candle = candles.iloc[i+1]
+        entry = float(entry_candle.open)
+        exit_price = float(entry_candle.close)
         if entry <= 0:
+            i += 1
             continue
         move = ((exit_price-entry)/entry*100)
         if result["signal"] == "VENDA":
             move = -move
         outcome = "WIN" if move > 0 else ("LOSS" if move < 0 else "EMPATE")
+        net_units = payout if outcome == "WIN" else (-1.0 if outcome == "LOSS" else 0.0)
         rows.append({
             "Ativo": pair, "Período": f"M{minutes}",
-            "Pontuação": result["confidence"],
-            "Faixa": result["alignment_label"],
+            "Pontuação": result["confidence"], "Faixa": result["alignment_label"],
+            "Regime": result.get("regime", ""), "Setup": result.get("setup", ""),
+            "ADX": result.get("adx", 0), "RSI": result.get("rsi", 0),
             "Sinal": result["signal"], "Resultado": outcome,
-            "Variação %": round(move, 5),
-            "Horário": candles.index[i+1]
+            "Variação %": round(move, 5), "Resultado por 1 unidade": net_units,
+            "Payout": payout*100, "Horário": candles.index[i+1]
         })
-    return pd.DataFrame(rows)
+        i += 2
+    data = pd.DataFrame(rows)
+    if not data.empty:
+        split_at = max(1, int(len(data)*0.70))
+        data["Amostra"] = ["Desenvolvimento"]*min(split_at, len(data)) + ["Validação"]*max(0, len(data)-split_at)
+    return data
 
 
 def summarize_backtest(data):
@@ -565,54 +721,62 @@ for key, default in [
 
 # -------------------- Scanner: seleciona três e fixa --------------------
 st.subheader("1. Scanner dos ativos")
+market_mode = st.radio("Mercado", ["Criptomoedas (Kraken)", "OTC (fonte da corretora)"], horizontal=True)
+if market_mode.startswith("OTC"):
+    st.warning("OTC selecionado. O scanner OTC fica bloqueado até integrar a cotação e o histórico da corretora escolhida. Não será usado preço da Kraken como substituto.")
+    broker_name = st.text_input("Nome da corretora OTC", placeholder="Informe a corretora para integrar a fonte correta")
+    st.caption("O feed OTC pode ter preços e horários próprios. A fonte exata é necessária para backtest e confirmação.")
 period = st.radio("Período de análise", ["M1", "M5", "M15"], horizontal=True,
                   index=["M1","M5","M15"].index(st.session_state.scan_period))
 minutes = PERIODOS[period]
 
 if st.button("🔎 ANALISAR E FIXAR OS 3 MELHORES", type="primary"):
-    candidates, errors = [], []
-    progress = st.progress(0)
-    status = st.empty()
-    for i, (name, pair) in enumerate(ATIVOS.items()):
-        status.write(f"Lendo histórico de {name}...")
-        try:
-            raw = fetch_ohlc(pair)
-            closed = build_timeframe(raw, minutes)
-            a = analyze(closed)
-            # Ranqueia pela força alinhada, mas mantém AGUARDAR se não houver setup.
-            rank = max(a["buy"], a["sell"]) + abs(a["buy"]-a["sell"])
-            candidates.append({"name":name, "pair":name, "pair_rest":pair,
-                               "minutes":minutes, "period":period,
-                               "raw":raw, "analysis":a, "rank":rank})
-        except Exception as e:
-            errors.append(f"{name}: {str(e)[:120]}")
-        progress.progress((i+1)/len(ATIVOS))
-    progress.empty(); status.empty()
-    candidates.sort(key=lambda z:z["rank"], reverse=True)
-    selected = candidates[:3]
-    # Não troca os ativos enquanto houver entrada armada ou operação em andamento.
-    em_andamento = any(x.get("status") in ("SINAL FIXADO", "ARMADO", "EM OPERAÇÃO")
-                       for x in st.session_state.monitor)
-    if em_andamento:
-        st.warning("Há operação armada/em andamento. Os três ativos atuais foram mantidos; o scanner não os substituiu.")
+    if market_mode.startswith("OTC"):
+        st.error("Scanner OTC indisponível: informe a corretora e integre o feed oficial antes de gerar sinais.")
     else:
-        new_items = []
-        for c in selected:
-            a = c["analysis"]
-            new_items.append({
-                "name":c["name"], "pair":c["pair"], "pair_rest":c["pair_rest"],
-                "minutes":minutes, "period":period, "raw":c["raw"],
-                "status":"AGUARDAR", "direction":"AGUARDAR",
-                "signal_bucket":None, "entry_time":None, "entry_price":None,
-                "expiry":None, "expiry_price":None, "result":None,
-                "variation":None, "last_analysis":a,
-                "message":"Ativo fixado. Lendo histórico e vela em formação.", "preview_direction":"AGUARDAR"
-            })
-        st.session_state.monitor = new_items
-    st.session_state.scan_period = period
-    st.session_state.scan_time = br_time(utcnow())
-    st.session_state.last_scan_errors = errors
-    st.rerun()
+        candidates, errors = [], []
+        progress = st.progress(0)
+        status = st.empty()
+        for i, (name, pair) in enumerate(ATIVOS.items()):
+            status.write(f"Lendo histórico de {name}...")
+            try:
+                raw = fetch_ohlc(pair)
+                closed = build_timeframe(raw, minutes)
+                a = analyze_v8(closed)
+                # Prioriza setups contextuais confirmados; não ranqueia só força de indicador.
+                rank = (1000 if a["signal"] in ("COMPRA", "VENDA") else 0) + a["confidence"]
+                candidates.append({"name":name, "pair":name, "pair_rest":pair,
+                                   "minutes":minutes, "period":period,
+                                   "raw":raw, "analysis":a, "rank":rank})
+            except Exception as e:
+                errors.append(f"{name}: {str(e)[:120]}")
+            progress.progress((i+1)/len(ATIVOS))
+        progress.empty(); status.empty()
+        candidates.sort(key=lambda z:z["rank"], reverse=True)
+        selected = candidates[:3]
+        # Não troca os ativos enquanto houver entrada armada ou operação em andamento.
+        em_andamento = any(x.get("status") in ("SINAL FIXADO", "ARMADO", "EM OPERAÇÃO")
+                           for x in st.session_state.monitor)
+        if em_andamento:
+            st.warning("Há operação armada/em andamento. Os três ativos atuais foram mantidos; o scanner não os substituiu.")
+        else:
+            new_items = []
+            for c in selected:
+                a = c["analysis"]
+                new_items.append({
+                    "name":c["name"], "pair":c["pair"], "pair_rest":c["pair_rest"],
+                    "minutes":minutes, "period":period, "raw":c["raw"],
+                    "status":"AGUARDAR", "direction":"AGUARDAR",
+                    "signal_bucket":None, "entry_time":None, "entry_price":None,
+                    "expiry":None, "expiry_price":None, "result":None,
+                    "variation":None, "last_analysis":a,
+                    "message":"Ativo fixado. Lendo histórico e vela em formação.", "preview_direction":"AGUARDAR"
+                })
+            st.session_state.monitor = new_items
+        st.session_state.scan_period = period
+        st.session_state.scan_time = br_time(utcnow())
+        st.session_state.last_scan_errors = errors
+        st.rerun()
 
 if st.session_state.last_scan_errors:
     with st.expander("Avisos do scanner"):
@@ -832,8 +996,10 @@ live_monitor()
 
 # -------------------- Validação histórica --------------------
 st.divider()
-st.subheader("3. Validação histórica da pontuação")
-st.caption("Teste por candle: sinal no fechamento, entrada na abertura seguinte e saída no fechamento dessa mesma vela. Não inclui payout, spread ou execução OTC.")
+st.subheader("3. Validação histórica v8.0 e expectativa")
+st.caption("Kraken spot apenas. Sinal após candle fechado; entrada na abertura seguinte e saída no fechamento. Trades sem sobreposição. A coluna de resultado por unidade aplica payout líquido de 90% informado, como aproximação binária; não replica execução nem liquidação da corretora.")
+st.metric("Acerto mínimo para equilíbrio com payout de 90%", f"{100/(1+PAYOUT):.2f}%")
+st.caption("Premissa: cada WIN rende +0,90 unidade e cada LOSS perde 1 unidade; empates ficam neutros. Se a corretora calcular o retorno de outra forma, o limite muda.")
 backtest_assets = st.multiselect(
     "Ativos para testar", list(ATIVOS.keys()), default=["BTC/USD", "ETH/USD", "SOL/USD"]
 )
@@ -874,6 +1040,13 @@ if not bt.empty:
         rate = wins/len(decisive)*100 if len(decisive) else 0
         st.write(f"**M{mins}:** {len(part)} operações | {rate:.1f}% de acerto em resultados WIN/LOSS")
         st.dataframe(summarize_backtest(part), use_container_width=True, hide_index=True)
+        for split_name in ["Desenvolvimento", "Validação"]:
+            sample_part = part[part["Amostra"] == split_name]
+            decisive_part = sample_part[sample_part["Resultado"].isin(["WIN", "LOSS"])]
+            if len(decisive_part):
+                win_part = int((decisive_part["Resultado"] == "WIN").sum())
+                net_part = float(sample_part["Resultado por 1 unidade"].sum())
+                st.write(f"**{split_name}:** {len(decisive_part)} resultados | {win_part/len(decisive_part)*100:.1f}% WIN | saldo teórico: {net_part:+.2f} unidades por 1 unidade arriscada")
     st.markdown("**Detalhamento das operações simuladas**")
     st.dataframe(bt.sort_values("Horário", ascending=False), use_container_width=True, hide_index=True)
     st.download_button("Baixar resultados CSV", bt.to_csv(index=False).encode("utf-8-sig"), "ke_backtest.csv", "text/csv")
@@ -900,5 +1073,5 @@ else:
 st.divider()
 st.warning("Dados da Kraken spot. Não são cotações OTC e não são necessariamente iguais às da corretora de opções.")
 st.caption("A previsão combina candles fechados e vela em formação; pode mudar até ser fixada. A pontuação mede alinhamento técnico, não probabilidade de acerto. O backtest usa candles históricos da Kraken e não garante desempenho futuro.")
-st.caption("Resultados são simulações por variação de preço; não incluem payout, spread, slippage ou latência da corretora. O app não envia ordens.")
+st.caption("Payout configurado para 90% de lucro líquido por acerto. O saldo econômico do backtest é apenas uma aproximação; não inclui spread, latência, divergência de cotação ou regras de empate da corretora. O app não envia ordens.")
 st.caption("Conforme o e-book Professor Trader: identificar a estrutura primeiro, combinar padrões com a direção do mercado, esperar confirmação e registrar resultados. Padrões não garantem sucesso.")
