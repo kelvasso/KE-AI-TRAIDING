@@ -10,22 +10,46 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ============================================================
-# KE AI TRADING 8.0
+# KE AI TRADING 8.1
 # Leitura de estrutura + padrões + acompanhamento persistente
 # Cripto: Kraken spot. OTC: exige fonte própria da corretora. Apenas simulação, sem ordens.
 # ============================================================
 
-st.set_page_config(page_title="KE AI TRADING", page_icon="📊", layout="centered")
+st.set_page_config(page_title="KE AI TRADING 8.1", page_icon="📊", layout="wide")
 
 st.markdown("""
 <style>
-.block-container {max-width: 760px !important; padding: 1rem .65rem 2rem !important;}
-div.stButton > button {width:100%; min-height:42px; border-radius:10px;}
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;600;700;800&family=Inter:wght@400;500;600;700;800&display=swap');
+:root { --ke-cyan:#39e7ff; --ke-blue:#527bff; --ke-violet:#a66bff; --ke-green:#32e6a1; --ke-red:#ff5577; }
+.stApp { background: radial-gradient(ellipse at 12% 0%, rgba(42,92,160,.22), transparent 36%), radial-gradient(ellipse at 88% 8%, rgba(112,56,170,.18), transparent 32%), #070b14; color:#e9f2ff; }
+.block-container {max-width: 1440px !important; padding: 1.2rem 1.4rem 3rem !important;}
+html, body, [class*="css"] {font-family:'Inter',sans-serif;}
+[data-testid="stHeader"] {background:rgba(7,11,20,.82);}
+[data-testid="stToolbar"] {right:1rem;}
+h1,h2,h3 {color:#eff8ff !important; letter-spacing:.02em;}
+h1 {font-family:'Orbitron',sans-serif !important; font-size:clamp(1.55rem,3vw,2.35rem) !important;}
+[data-testid="stMetric"] {background:linear-gradient(145deg,rgba(18,31,52,.92),rgba(11,18,32,.92)); border:1px solid rgba(57,231,255,.22); border-radius:14px; padding:14px 16px; box-shadow:0 0 22px rgba(30,150,220,.07), inset 0 1px rgba(255,255,255,.04);}
+[data-testid="stMetricLabel"] {color:#91a9c8 !important;}
+[data-testid="stMetricValue"] {color:#eafaff !important; font-family:'Orbitron',sans-serif;}
+[data-testid="stVerticalBlockBorderWrapper"] > div {background:linear-gradient(145deg,rgba(17,29,49,.82),rgba(9,15,27,.92)); border:1px solid rgba(91,151,211,.22) !important; border-radius:16px !important; box-shadow:0 8px 28px rgba(0,0,0,.18);}
+div.stButton > button, [data-testid="stDownloadButton"] button {width:100%; min-height:44px; border-radius:11px; border:1px solid rgba(57,231,255,.55); background:linear-gradient(100deg,#145d85,#384ca1); color:white; font-weight:700; box-shadow:0 0 18px rgba(57,231,255,.12); transition:all .18s ease;}
+div.stButton > button:hover, [data-testid="stDownloadButton"] button:hover {border-color:#7af2ff; box-shadow:0 0 24px rgba(57,231,255,.28); color:white;}
+[data-testid="stRadio"] label, [data-testid="stCaptionContainer"] {color:#9fb2cb;}
+[data-testid="stDataFrame"] {border:1px solid rgba(57,231,255,.18); border-radius:12px; overflow:hidden;}
+hr {border-color:rgba(91,151,211,.2);}
+.ke-hero {padding:22px 24px; margin:0 0 18px; border-radius:18px; border:1px solid rgba(57,231,255,.32); background:linear-gradient(110deg,rgba(12,45,72,.96),rgba(24,24,57,.94) 62%,rgba(47,25,72,.9)); box-shadow:0 0 32px rgba(57,231,255,.09), inset 0 1px rgba(255,255,255,.06);}
+.ke-kicker {font:600 11px 'Orbitron',sans-serif; letter-spacing:.22em; color:#63eaff; text-transform:uppercase;}
+.ke-title {font:800 clamp(25px,4vw,39px) 'Orbitron',sans-serif; color:#f2fbff; margin:7px 0 5px;}
+.ke-sub {color:#a9bed9; font-size:13px;}
+.ke-status {display:inline-block; margin-top:12px; padding:6px 10px; border-radius:30px; border:1px solid rgba(50,230,161,.35); color:#69efbb; background:rgba(50,230,161,.08); font-size:11px; letter-spacing:.08em;}
 </style>
+<div class="ke-hero">
+  <div class="ke-kicker">KE SYSTEMS · INTELLIGENT MARKET ANALYSIS</div>
+  <div class="ke-title">KE AI TRADING <span style="color:#39e7ff">8.1</span></div>
+  <div class="ke-sub">Leitura contextual · Scanner multiativos · Monitoramento em tempo real · Backtest</div>
+  <div class="ke-status">● MOTOR DE ANÁLISE ATIVO · SIMULAÇÃO</div>
+</div>
 """, unsafe_allow_html=True)
-
-st.title("📊 KE AI TRADING")
-st.caption("Versão 8.0 | Leitura contextual, filtro de mercado e validação econômica")
 
 BASE_URL = "https://api.kraken.com/0/public"
 WS_URL = "wss://ws.kraken.com/v2"
@@ -38,7 +62,7 @@ ATIVOS = {
 }
 PERIODOS = {"M1": 1, "M5": 5, "M15": 15}
 MAX_TICK_AGE = 8.0
-PAYOUT = 0.90  # lucro líquido por unidade arriscada, informado pelo usuário
+PAYOUT = 0.85  # lucro líquido por unidade arriscada, informado pelo usuário
 JANELA_ARMAR_MIN = 2.0
 JANELA_ARMAR_MAX = 8.0
 
@@ -360,7 +384,7 @@ def analyze(df):
     }
 
 
-# -------------------- Motor contextual v8.0 --------------------
+# -------------------- Motor contextual v8.1 --------------------
 def analyze_v8(df):
     """
     Estratégia conservadora:
@@ -371,7 +395,7 @@ def analyze_v8(df):
     Score é alinhamento técnico, não probabilidade.
     """
     if len(df) < 40:
-        raise ValueError("Histórico insuficiente para a leitura contextual v8.0")
+        raise ValueError("Histórico insuficiente para a leitura contextual v8.1")
 
     x = df.copy()
     close = x.close.astype(float)
@@ -996,9 +1020,9 @@ live_monitor()
 
 # -------------------- Validação histórica --------------------
 st.divider()
-st.subheader("3. Validação histórica v8.0 e expectativa")
-st.caption("Kraken spot apenas. Sinal após candle fechado; entrada na abertura seguinte e saída no fechamento. Trades sem sobreposição. A coluna de resultado por unidade aplica payout líquido de 90% informado, como aproximação binária; não replica execução nem liquidação da corretora.")
-st.metric("Acerto mínimo para equilíbrio com payout de 90%", f"{100/(1+PAYOUT):.2f}%")
+st.subheader("3. Validação histórica v8.1 e expectativa")
+st.caption("Kraken spot apenas. Sinal após candle fechado; entrada na abertura seguinte e saída no fechamento. Trades sem sobreposição. A coluna de resultado por unidade aplica payout líquido de 85% informado, como aproximação binária; não replica execução nem liquidação da corretora.")
+st.metric("Acerto mínimo para equilíbrio com payout de 85%", f"{100/(1+PAYOUT):.2f}%")
 st.caption("Premissa: cada WIN rende +0,90 unidade e cada LOSS perde 1 unidade; empates ficam neutros. Se a corretora calcular o retorno de outra forma, o limite muda.")
 backtest_assets = st.multiselect(
     "Ativos para testar", list(ATIVOS.keys()), default=["BTC/USD", "ETH/USD", "SOL/USD"]
@@ -1073,5 +1097,5 @@ else:
 st.divider()
 st.warning("Dados da Kraken spot. Não são cotações OTC e não são necessariamente iguais às da corretora de opções.")
 st.caption("A previsão combina candles fechados e vela em formação; pode mudar até ser fixada. A pontuação mede alinhamento técnico, não probabilidade de acerto. O backtest usa candles históricos da Kraken e não garante desempenho futuro.")
-st.caption("Payout configurado para 90% de lucro líquido por acerto. O saldo econômico do backtest é apenas uma aproximação; não inclui spread, latência, divergência de cotação ou regras de empate da corretora. O app não envia ordens.")
+st.caption("Payout configurado para 85% de lucro líquido por acerto. O saldo econômico do backtest é apenas uma aproximação; não inclui spread, latência, divergência de cotação ou regras de empate da corretora. O app não envia ordens.")
 st.caption("Conforme o e-book Professor Trader: identificar a estrutura primeiro, combinar padrões com a direção do mercado, esperar confirmação e registrar resultados. Padrões não garantem sucesso.")
