@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ============================================================
-# KE AI TRADING 7.3
+# KE AI TRADING 7.4
 # Leitura de estrutura + padrões + acompanhamento persistente
 # Dados: Kraken spot (não OTC). Apenas simulação, sem ordens.
 # ============================================================
@@ -25,7 +25,7 @@ div.stButton > button {width:100%; min-height:42px; border-radius:10px;}
 """, unsafe_allow_html=True)
 
 st.title("📊 KE AI TRADING")
-st.caption("Versão 7.3 | Sinal fixado + cronômetros em tempo real + backtest")
+st.caption("Versão 7.4 | Previsão da próxima vela com leitura histórica e ao vivo")
 
 BASE_URL = "https://api.kraken.com/0/public"
 WS_URL = "wss://ws.kraken.com/v2"
@@ -347,6 +347,122 @@ def analyze(df):
         "reasons": reasons[-5:], "closed_candle": x.index[-1].to_pydatetime()
     }
 
+# -------------------- Previsão da próxima vela com vela em formação --------------------
+def get_live_timeframe_candle(m1, minutes):
+    """Retorna OHLC da vela do timeframe que ainda está em formação."""
+    if m1 is None or m1.empty:
+        return None
+    now = utcnow()
+    bucket = pd.Timestamp(now).floor(f"{minutes}min")
+    if minutes == 1:
+        frame = m1.copy()
+    else:
+        frame = m1.resample(f"{minutes}min", label="left", closed="left").agg({
+            "open": "first", "high": "max", "low": "min",
+            "close": "last", "volume": "sum"
+        }).dropna()
+    if bucket not in frame.index:
+        return None
+    return frame.loc[bucket]
+
+
+def analyze_next_candle(closed_df, live_candle):
+    """Combina estrutura/indicadores históricos com a vela atual ainda aberta."""
+    base = analyze(closed_df)
+    if live_candle is None:
+        base.update({
+            "signal": "AGUARDAR",
+            "live_description": "Vela em formação indisponível",
+            "live_buy": 0,
+            "live_sell": 0,
+            "confidence": 0,
+            "alignment_label": "Sem leitura ao vivo"
+        })
+        return base
+
+    o = float(live_candle.open)
+    h = float(live_candle.high)
+    l = float(live_candle.low)
+    c = float(live_candle.close)
+    span = max(h-l, abs(c)*1e-10, 1e-12)
+    body_ratio = abs(c-o)/span
+    upper_ratio = (h-max(o,c))/span
+    lower_ratio = (min(o,c)-l)/span
+    close_position = (c-l)/span
+
+    buy = int(base["buy"])
+    sell = int(base["sell"])
+    details = []
+
+    # A vela atual só ajusta a previsão; não é tratada como vela fechada.
+    if c > o and close_position >= 0.70 and body_ratio >= 0.35:
+        buy += 2
+        details.append("Vela atual com pressão compradora e fechamento próximo da máxima")
+    elif c < o and close_position <= 0.30 and body_ratio >= 0.35:
+        sell += 2
+        details.append("Vela atual com pressão vendedora e preço próximo da mínima")
+
+    if lower_ratio >= 0.45 and close_position >= 0.60:
+        buy += 1
+        details.append("Rejeição de preços baixos na vela em formação")
+    if upper_ratio >= 0.45 and close_position <= 0.40:
+        sell += 1
+        details.append("Rejeição de preços altos na vela em formação")
+
+    # Se a vela atual estiver contra a direção histórica, reduz a confiança.
+    if c < o:
+        buy = max(0, buy-1)
+    elif c > o:
+        sell = max(0, sell-1)
+
+    difference = buy-sell
+    if buy >= 7 and difference >= 3:
+        signal_name = "COMPRA"
+    elif sell >= 7 and difference <= -3:
+        signal_name = "VENDA"
+    else:
+        signal_name = "AGUARDAR"
+
+    directional = max(buy, sell)
+    alignment = int(round(min(10, directional)*10))
+    if alignment < 40:
+        label = "Fraco"
+    elif alignment < 60:
+        label = "Moderado"
+    elif alignment < 75:
+        label = "Bom"
+    elif alignment < 90:
+        label = "Forte"
+    else:
+        label = "Muito forte"
+
+    if c > o:
+        live_desc = "Compradora" if close_position >= .60 else "Alta perdendo força / indecisão"
+    elif c < o:
+        live_desc = "Vendedora" if close_position <= .40 else "Baixa perdendo força / indecisão"
+    else:
+        live_desc = "Doji / equilíbrio momentâneo"
+
+    base.update({
+        "signal": signal_name,
+        "buy": buy,
+        "sell": sell,
+        "confidence": alignment,
+        "alignment_label": label,
+        "live_description": live_desc,
+        "live_buy": buy-int(base["buy"]),
+        "live_sell": sell-int(base["sell"]),
+        "live_open": o,
+        "live_high": h,
+        "live_low": l,
+        "live_price": c,
+        "live_body_ratio": round(body_ratio*100, 1),
+        "live_close_position": round(close_position*100, 1),
+        "reasons": (base.get("reasons", []) + details)[-6:]
+    })
+    return base
+
+
 # -------------------- Backtest histórico por timeframe --------------------
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_backtest_ohlc(pair, interval):
@@ -479,7 +595,7 @@ if st.button("🔎 ANALISAR E FIXAR OS 3 MELHORES", type="primary"):
                 "signal_bucket":None, "entry_time":None, "entry_price":None,
                 "expiry":None, "expiry_price":None, "result":None,
                 "variation":None, "last_analysis":a,
-                "message":"Ativo fixado. Aguardando janela de preparação."
+                "message":"Ativo fixado. Lendo histórico e vela em formação.", "preview_direction":"AGUARDAR"
             })
         st.session_state.monitor = new_items
     st.session_state.scan_period = period
@@ -521,7 +637,7 @@ def update_item(item):
     now = utcnow()
     minutes = item["minutes"]
 
-    # Sinal fixado/entrada aberta: não recalcula nem troca a direção.
+    # Uma entrada já iniciada permanece fixa até o vencimento.
     if item["status"] == "EM OPERAÇÃO":
         tick, connected, msg = get_tick(item["pair"])
         if tick:
@@ -534,25 +650,24 @@ def update_item(item):
                 item["message"] = "Vencimento alcançado; aguardando cotação atualizada para registrar a saída."
         return
 
-    if item["status"] == "FINALIZADO":
+    if item["status"] in ("FINALIZADO", "CANCELADO"):
         return
 
-    # Atualiza o preço/tick e os candles para a leitura, sem mexer em sinal já fixado.
     raw, live, fresh, ws_msg = update_m1_with_tick(item["raw"], item["pair"])
     item["raw"] = raw
     if live is not None:
         item["live_price"] = live
 
-    # Se já existe sinal fixado, aguarda a abertura programada.
+    # Sinal travado: não recalcula a direção após a janela de confirmação.
     if item["status"] in ("SINAL FIXADO", "ARMADO", "CONFIRMADO"):
         planned = item.get("planned_open")
         if planned is None:
             item["status"] = "AGUARDAR"
-            item["message"] = "Sinal sem horário programado; aguardando nova leitura."
+            item["message"] = "Sinal sem horário programado; retomando leitura."
             return
         if now < planned:
             left = max(0, int((planned-now).total_seconds()))
-            item["message"] = f"{item['direction']} FIXADO. Entrada prevista em {left}s; sinal protegido contra novas leituras."
+            item["message"] = f"{item['direction']} fixado. Entrada prevista em {left}s."
             return
         tick, connected, msg = get_tick(item["pair"])
         if tick and connected and tick_age(tick) <= MAX_TICK_AGE and tick["time"] >= planned:
@@ -565,38 +680,47 @@ def update_item(item):
             item["status"] = "CANCELADO"
             item["message"] = "Entrada cancelada: não houve cotação válida na janela de abertura."
         else:
-            item["message"] = "Horário de entrada alcançado; aguardando primeiro tick válido da Kraken."
+            item["message"] = "Aguardando primeiro tick válido na abertura."
         return
 
     closed = build_timeframe(raw, minutes)
     if len(closed) < 45:
-        item["message"] = "Aguardando histórico suficiente de candles fechados."
+        item["message"] = "Aguardando histórico suficiente de velas fechadas."
         return
 
-    a = analyze(closed)
+    live_candle = get_live_timeframe_candle(raw, minutes)
+    a = analyze_next_candle(closed, live_candle)
     item["last_analysis"] = a
+
     now_bucket = period_start(now, minutes)
     next_open = now_bucket + timedelta(minutes=minutes)
+    seconds_to_open = (next_open-now).total_seconds()
+    item["preview_direction"] = a["signal"]
+    item["preview_bucket"] = now_bucket
 
-    # Fixa imediatamente qualquer COMPRA/VENDA calculada com candle fechado.
-    # O sinal fica imutável até a entrada e o encerramento da operação.
-    if a["signal"] in ("COMPRA", "VENDA"):
-        item["status"] = "SINAL FIXADO"
+    # Durante quase toda a vela, a previsão pode mudar com a leitura ao vivo.
+    # Só congela nos últimos 2 a 8 segundos antes da próxima abertura.
+    if JANELA_ARMAR_MIN <= seconds_to_open <= JANELA_ARMAR_MAX:
+        if a["signal"] in ("COMPRA", "VENDA") and fresh:
+            item["status"] = "SINAL FIXADO"
+            item["direction"] = a["signal"]
+            item["signal_bucket"] = now_bucket
+            item["planned_open"] = next_open
+            item["signal_time"] = now
+            item["signal_score"] = a.get("confidence", 0)
+            item["signal_label"] = a.get("alignment_label", "")
+            item["message"] = f"{a['signal']} confirmado para a próxima vela e fixado até a entrada."
+        else:
+            item["status"] = "PREVISÃO"
+            item["direction"] = a["signal"]
+            item["message"] = "Janela de entrada: sem confirmação suficiente ou tick recente."
+    else:
+        item["status"] = "PREVISÃO"
         item["direction"] = a["signal"]
-        item["signal_bucket"] = now_bucket
-        item["planned_open"] = next_open
-        item["signal_time"] = now
-        item["signal_score"] = a.get("confidence", 0)
-        item["signal_label"] = a.get("alignment_label", "")
-        item["message"] = f"{a['signal']} fixado. Não será alterado até concluir ou cancelar a entrada."
-        return
-
-    item["signal_bucket"] = now_bucket
-    item["status"] = "AGUARDAR"
-    item["direction"] = "AGUARDAR"
-    candle_close = now_bucket + timedelta(minutes=minutes)
-    left = max(0, int((candle_close-now).total_seconds()))
-    item["message"] = f"Sem sinal confirmado. Próximo fechamento em {left}s."
+        item["message"] = (
+            f"Leitura ao vivo da vela em formação. Próxima abertura em {max(0,int(seconds_to_open))}s. "
+            "A previsão pode mudar até a confirmação final."
+        )
 
 # -------------------- Monitor visual --------------------
 st.divider()
@@ -644,6 +768,10 @@ def live_monitor():
                 st.metric("Contagem regressiva para entrada", f"{entry_seconds//60:02d}:{entry_seconds%60:02d}")
                 st.caption("A direção permanece fixada até a entrada. A entrada simulada depende de um tick válido no horário programado.")
 
+            if status in ("PREVISÃO", "AGUARDAR"):
+                st.markdown("**PREVISÃO PARA A PRÓXIMA VELA — PODE MUDAR**")
+                st.write(f"**Direção prevista neste momento:** {item.get('preview_direction', item.get('direction', 'AGUARDAR'))}")
+
             if status not in ("EM OPERAÇÃO", "FINALIZADO", "ARMADO", "SINAL FIXADO"):
                 st.write(f"**Próximo fechamento da vela {item['period']}:** {br_time(candle_close)}")
                 st.metric("Tempo para fechar a vela atual", f"{candle_seconds//60:02d}:{candle_seconds%60:02d}")
@@ -656,7 +784,10 @@ def live_monitor():
                 score_cols[1].metric("Sinal atual", analysis.get("signal", "AGUARDAR"))
                 st.markdown(f"**Classificação:** {analysis.get('alignment_label', 'Indisponível')}")
                 st.write(f"**Estrutura:** {analysis.get('structure', '--')}")
-                st.write(f"**Padrão de vela:** {analysis.get('pattern', '--')}")
+                st.write(f"**Padrão histórico:** {analysis.get('pattern', '--')}")
+                st.write(f"**Vela em formação:** {analysis.get('live_description', '--')}")
+                if analysis.get("live_price") is not None:
+                    st.write(f"**Preço da vela atual:** {analysis.get('live_price'):.8f} | Corpo: {analysis.get('live_body_ratio', 0):.1f}%")
 
             if status == "EM OPERAÇÃO":
                 st.write(f"**Direção fixada:** {item['direction']}")
@@ -745,6 +876,6 @@ else:
 
 st.divider()
 st.warning("Dados da Kraken spot. Não são cotações OTC e não são necessariamente iguais às da corretora de opções.")
-st.caption("A pontuação mede alinhamento técnico, não probabilidade de acerto. O backtest usa candles históricos da Kraken e não garante desempenho futuro.")
+st.caption("A previsão combina candles fechados e vela em formação; pode mudar até ser fixada. A pontuação mede alinhamento técnico, não probabilidade de acerto. O backtest usa candles históricos da Kraken e não garante desempenho futuro.")
 st.caption("Resultados são simulações por variação de preço; não incluem payout, spread, slippage ou latência da corretora. O app não envia ordens.")
 st.caption("Conforme o e-book Professor Trader: identificar a estrutura primeiro, combinar padrões com a direção do mercado, esperar confirmação e registrar resultados. Padrões não garantem sucesso.")
