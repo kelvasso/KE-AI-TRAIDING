@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ============================================================
-# KE AI TRADING 7.1
+# KE AI TRADING 7.3
 # Leitura de estrutura + padrões + acompanhamento persistente
 # Dados: Kraken spot (não OTC). Apenas simulação, sem ordens.
 # ============================================================
@@ -25,7 +25,7 @@ div.stButton > button {width:100%; min-height:42px; border-radius:10px;}
 """, unsafe_allow_html=True)
 
 st.title("📊 KE AI TRADING")
-st.caption("Versão 7.1 | Entrada programada + contagem regressiva + backtest")
+st.caption("Versão 7.3 | Sinal fixado + cronômetros em tempo real + backtest")
 
 BASE_URL = "https://api.kraken.com/0/public"
 WS_URL = "wss://ws.kraken.com/v2"
@@ -464,7 +464,7 @@ if st.button("🔎 ANALISAR E FIXAR OS 3 MELHORES", type="primary"):
     candidates.sort(key=lambda z:z["rank"], reverse=True)
     selected = candidates[:3]
     # Não troca os ativos enquanto houver entrada armada ou operação em andamento.
-    em_andamento = any(x.get("status") in ("ARMADO", "EM OPERAÇÃO")
+    em_andamento = any(x.get("status") in ("SINAL FIXADO", "ARMADO", "EM OPERAÇÃO")
                        for x in st.session_state.monitor)
     if em_andamento:
         st.warning("Há operação armada/em andamento. Os três ativos atuais foram mantidos; o scanner não os substituiu.")
@@ -519,88 +519,84 @@ def finish_trade(item, final_price, final_time):
 
 def update_item(item):
     now = utcnow()
-    # 1) Prioridade absoluta: operação aberta é acompanhada até o vencimento.
+    minutes = item["minutes"]
+
+    # Sinal fixado/entrada aberta: não recalcula nem troca a direção.
     if item["status"] == "EM OPERAÇÃO":
         tick, connected, msg = get_tick(item["pair"])
         if tick:
             item["live_price"] = float(tick["price"])
             item["tick_age"] = tick_age(tick)
         if now >= item["expiry"]:
-            # Usa primeiro tick recebido no vencimento ou depois; sem ele, aguarda.
             if tick and tick["time"] >= item["expiry"] and tick_age(tick) <= MAX_TICK_AGE:
                 finish_trade(item, float(tick["price"]), tick["time"])
             else:
-                item["message"] = "Vencimento alcançado; aguardando o primeiro negócio atualizado no vencimento ou depois dele."
+                item["message"] = "Vencimento alcançado; aguardando cotação atualizada para registrar a saída."
         return
 
     if item["status"] == "FINALIZADO":
         return
 
+    # Atualiza o preço/tick e os candles para a leitura, sem mexer em sinal já fixado.
     raw, live, fresh, ws_msg = update_m1_with_tick(item["raw"], item["pair"])
     item["raw"] = raw
     if live is not None:
         item["live_price"] = live
 
-    minutes = item["minutes"]
+    # Se já existe sinal fixado, aguarda a abertura programada.
+    if item["status"] in ("SINAL FIXADO", "ARMADO", "CONFIRMADO"):
+        planned = item.get("planned_open")
+        if planned is None:
+            item["status"] = "AGUARDAR"
+            item["message"] = "Sinal sem horário programado; aguardando nova leitura."
+            return
+        if now < planned:
+            left = max(0, int((planned-now).total_seconds()))
+            item["message"] = f"{item['direction']} FIXADO. Entrada prevista em {left}s; sinal protegido contra novas leituras."
+            return
+        tick, connected, msg = get_tick(item["pair"])
+        if tick and connected and tick_age(tick) <= MAX_TICK_AGE and tick["time"] >= planned:
+            item["status"] = "EM OPERAÇÃO"
+            item["entry_time"] = planned
+            item["entry_price"] = float(tick["price"])
+            item["expiry"] = planned + timedelta(minutes=minutes)
+            item["message"] = "Entrada simulada registrada. Direção fixada até o vencimento."
+        elif (now-planned).total_seconds() > MAX_TICK_AGE:
+            item["status"] = "CANCELADO"
+            item["message"] = "Entrada cancelada: não houve cotação válida na janela de abertura."
+        else:
+            item["message"] = "Horário de entrada alcançado; aguardando primeiro tick válido da Kraken."
+        return
+
     closed = build_timeframe(raw, minutes)
     if len(closed) < 45:
         item["message"] = "Aguardando histórico suficiente de candles fechados."
         return
+
     a = analyze(closed)
     item["last_analysis"] = a
-
-    # Sinal só é preparado uma vez por ciclo, usando candles já fechados.
     now_bucket = period_start(now, minutes)
     next_open = now_bucket + timedelta(minutes=minutes)
-    seconds_to_open = (next_open-now).total_seconds()
 
-    # A entrada armada pertence ao ciclo anterior; processa-a antes de abrir um novo ciclo.
-    if item["status"] in ("ARMADO", "CONFIRMADO"):
-        # Uma vez armado, usa o horário original, mesmo depois da virada da vela.
-        armed_open = item.get("planned_open") or next_open
-        if now >= armed_open:
-            tick, connected, msg = get_tick(item["pair"])
-            if tick and connected and tick_age(tick) <= MAX_TICK_AGE:
-                item["status"] = "EM OPERAÇÃO"
-                item["entry_time"] = armed_open
-                item["entry_price"] = float(tick["price"])
-                item["expiry"] = armed_open + timedelta(minutes=minutes)
-                item["message"] = "Entrada simulada registrada. Acompanhando até o vencimento."
-            else:
-                item["status"] = "CANCELADO"
-                item["message"] = "Entrada não registrada: cotação não estava atualizada na abertura."
-        else:
-            armed_open = item.get("planned_open") or next_open
-            wait_seconds = max(0, int((armed_open-now).total_seconds()))
-            item["message"] = f"{item['direction']} preparado. Abertura em {wait_seconds}s."
-        return
-
-    if item["signal_bucket"] != now_bucket:
+    # Fixa imediatamente qualquer COMPRA/VENDA calculada com candle fechado.
+    # O sinal fica imutável até a entrada e o encerramento da operação.
+    if a["signal"] in ("COMPRA", "VENDA"):
+        item["status"] = "SINAL FIXADO"
+        item["direction"] = a["signal"]
         item["signal_bucket"] = now_bucket
-        item["status"] = "AGUARDAR"
-        item["direction"] = "AGUARDAR"
-        item["message"] = "Novo ciclo. Analisando a estrutura das velas fechadas."
-
-    if item["status"] == "CANCELADO":
+        item["planned_open"] = next_open
+        item["signal_time"] = now
+        item["signal_score"] = a.get("confidence", 0)
+        item["signal_label"] = a.get("alignment_label", "")
+        item["message"] = f"{a['signal']} fixado. Não será alterado até concluir ou cancelar a entrada."
         return
 
-    if JANELA_ARMAR_MIN <= seconds_to_open <= JANELA_ARMAR_MAX:
-        if a["signal"] in ("COMPRA", "VENDA") and fresh:
-            item["status"] = "ARMADO"
-            item["direction"] = a["signal"]
-            item["planned_open"] = next_open
-            item["message"] = (
-                f"{a['signal']} armado com base nos candles fechados. "
-                "Aguardando abertura para registrar preço de referência."
-            )
-        elif not fresh:
-            item["message"] = "Sem tick recente; não arma entrada neste ciclo."
-        else:
-            item["message"] = "Sem confluência suficiente; aguardando próximo ciclo."
-    elif seconds_to_open < JANELA_ARMAR_MIN:
-        item["message"] = "Janela de preparação passou. Não persegue entrada; aguarda próximo ciclo."
-    else:
-        item["message"] = "Analisando tendência, estrutura, padrões e níveis."
+    item["signal_bucket"] = now_bucket
+    item["status"] = "AGUARDAR"
+    item["direction"] = "AGUARDAR"
+    candle_close = now_bucket + timedelta(minutes=minutes)
+    left = max(0, int((candle_close-now).total_seconds()))
+    item["message"] = f"Sem sinal confirmado. Próximo fechamento em {left}s."
 
 # -------------------- Monitor visual --------------------
 st.divider()
@@ -613,7 +609,7 @@ else:
 
 st.caption("Os ativos selecionados ficam fixos. Uma operação aberta não é substituída pelo scanner.")
 
-@st.fragment(run_every="1s")
+@st.fragment(run_every=1)
 def live_monitor():
     items = st.session_state.get("monitor", [])
     if not items:
@@ -639,16 +635,16 @@ def live_monitor():
             candle_close = candle_open + timedelta(minutes=item["minutes"])
             candle_seconds = max(0, int((candle_close-now_local).total_seconds()))
 
-            if status == "ARMADO":
+            if status in ("SINAL FIXADO", "ARMADO"):
                 planned = item.get("planned_open")
                 entry_seconds = max(0, int((planned-now_local).total_seconds())) if planned else 0
-                st.markdown("**ENTRADA PROGRAMADA**")
+                st.markdown("**SINAL FIXADO — DIREÇÃO NÃO SERÁ ALTERADA**")
                 st.write(f"**Direção:** {item['direction']}")
-                st.write(f"**Horário exato previsto para entrada:** {br_time(planned)}")
+                st.write(f"**Horário previsto para entrada:** {br_time(planned)}")
                 st.metric("Contagem regressiva para entrada", f"{entry_seconds//60:02d}:{entry_seconds%60:02d}")
-                st.caption("A entrada só será registrada quando chegar esse horário e houver cotação recente. Até lá, é apenas um sinal preparado.")
+                st.caption("A direção permanece fixada até a entrada. A entrada simulada depende de um tick válido no horário programado.")
 
-            if status not in ("EM OPERAÇÃO", "FINALIZADO", "ARMADO"):
+            if status not in ("EM OPERAÇÃO", "FINALIZADO", "ARMADO", "SINAL FIXADO"):
                 st.write(f"**Próximo fechamento da vela {item['period']}:** {br_time(candle_close)}")
                 st.metric("Tempo para fechar a vela atual", f"{candle_seconds//60:02d}:{candle_seconds%60:02d}")
                 st.caption("O horário acima é o fechamento do candle em andamento, não uma ordem de entrada.")
@@ -663,6 +659,7 @@ def live_monitor():
                 st.write(f"**Padrão de vela:** {analysis.get('pattern', '--')}")
 
             if status == "EM OPERAÇÃO":
+                st.write(f"**Direção fixada:** {item['direction']}")
                 st.write(f"**Entrada registrada:** {br_time(item['entry_time'])} | **Preço:** {item['entry_price']:.8f}")
                 st.write(f"**Horário previsto de encerramento:** {br_time(item['expiry'])}")
                 remain = max(0, int((item['expiry']-utcnow()).total_seconds()))
