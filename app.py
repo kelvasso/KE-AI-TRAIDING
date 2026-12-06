@@ -632,6 +632,8 @@ def live_monitor():
             head[0].markdown(f"### {item['name']}")
             head[1].markdown(f"**{item['period']}**")
             status = item["status"]
+            analysis = item.get("last_analysis", {})
+            live = item.get("live_price", analysis.get("price"))
             now_local = utcnow()
             candle_open = period_start(now_local, item["minutes"])
             candle_close = candle_open + timedelta(minutes=item["minutes"])
@@ -651,13 +653,26 @@ def live_monitor():
                 st.metric("Tempo para fechar a vela atual", f"{candle_seconds//60:02d}:{candle_seconds%60:02d}")
                 st.caption("O horário acima é o fechamento do candle em andamento, não uma ordem de entrada.")
 
+            # Exibe novamente a leitura e a classificação em todos os estados.
+            if analysis:
+                score_cols = st.columns(2)
+                score_cols[0].metric("Alinhamento técnico", f"{analysis.get('confidence', 0)}/100")
+                score_cols[1].metric("Sinal atual", analysis.get("signal", "AGUARDAR"))
+                st.markdown(f"**Classificação:** {analysis.get('alignment_label', 'Indisponível')}")
+                st.write(f"**Estrutura:** {analysis.get('structure', '--')}")
+                st.write(f"**Padrão de vela:** {analysis.get('pattern', '--')}")
+
             if status == "EM OPERAÇÃO":
                 st.write(f"**Entrada registrada:** {br_time(item['entry_time'])} | **Preço:** {item['entry_price']:.8f}")
                 st.write(f"**Horário previsto de encerramento:** {br_time(item['expiry'])}")
                 remain = max(0, int((item['expiry']-utcnow()).total_seconds()))
                 st.progress(min(1.0, max(0.0, 1-remain/(item['minutes']*60))))
                 st.metric("Contagem regressiva para encerrar a operação", f"{remain//60:02d}:{remain%60:02d}")
-                st.write(f"**Variação desde a entrada:** {((live-item['entry_price'])/item['entry_price']*100*(1 if item['direction']=='COMPRA' else -1)):.5f}%")
+                if live is not None and item.get("entry_price"):
+                    live_variation = ((float(live)-item['entry_price'])/item['entry_price']*100*(1 if item['direction']=='COMPRA' else -1))
+                    st.write(f"**Variação desde a entrada:** {live_variation:.5f}%")
+                else:
+                    st.write("**Variação desde a entrada:** aguardando cotação atualizada")
             if status == "FINALIZADO":
                 st.write(f"**Resultado:** {item['result']} | **Variação:** {item.get('variation',0):.5f}%")
             st.caption(item.get("message",""))
