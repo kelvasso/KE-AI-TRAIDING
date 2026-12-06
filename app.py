@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ============================================================
-# KE AI TRADING 7.0
+# KE AI TRADING 7.1
 # Leitura de estrutura + padrões + acompanhamento persistente
 # Dados: Kraken spot (não OTC). Apenas simulação, sem ordens.
 # ============================================================
@@ -25,7 +25,7 @@ div.stButton > button {width:100%; min-height:42px; border-radius:10px;}
 """, unsafe_allow_html=True)
 
 st.title("📊 KE AI TRADING")
-st.caption("Versão 7.0 | Estrutura de mercado + leitura de candles + monitoramento")
+st.caption("Versão 7.1 | Entrada programada + contagem regressiva + backtest")
 
 BASE_URL = "https://api.kraken.com/0/public"
 WS_URL = "wss://ws.kraken.com/v2"
@@ -632,40 +632,31 @@ def live_monitor():
             head[0].markdown(f"### {item['name']}")
             head[1].markdown(f"**{item['period']}**")
             status = item["status"]
+            now_local = utcnow()
+            candle_open = period_start(now_local, item["minutes"])
+            candle_close = candle_open + timedelta(minutes=item["minutes"])
+            candle_seconds = max(0, int((candle_close-now_local).total_seconds()))
+
             if status == "ARMADO":
-                st.warning(f"⏳ ENTRADA PREPARADA: {item['direction']}")
-            elif status == "EM OPERAÇÃO":
-                st.success(f"🟢 EM OPERAÇÃO: {item['direction']}")
-            elif status == "FINALIZADO":
-                if item["result"] == "WIN":
-                    st.success("WIN — resultado teórico")
-                elif item["result"] == "LOSS":
-                    st.error("LOSS — resultado teórico")
-                else:
-                    st.info(f"Resultado: {item['result']}")
-            elif status == "CANCELADO":
-                st.error("ENTRADA NÃO REALIZADA")
-            else:
-                st.info("AGUARDANDO CONFIGURAÇÃO")
-            a = item.get("last_analysis", {})
-            live = item.get("live_price", a.get("price", 0))
-            c1,c2 = st.columns(2)
-            c1.metric("Preço atual / referência", f"{live:.8f}" if live else "--")
-            c2.metric("Alinhamento técnico", f"{a.get('confidence',0)}/100", a.get("alignment_label", ""))
-            c3,c4 = st.columns(2)
-            c3.write(f"**Estrutura:** {a.get('structure','--')}")
-            c4.write(f"**RSI:** {a.get('rsi','--')}")
-            st.write(f"**Padrão:** {a.get('pattern','--')}")
-            st.write(f"**Leitura:** {a.get('signal','AGUARDAR')}")
-            st.caption("Confluências: " + ("; ".join(a.get("reasons",[])) if a.get("reasons") else "Nenhuma confluência forte"))
-            if status == "ARMADO":
-                st.write(f"**Abertura prevista:** {br_time(item.get('planned_open'))}")
+                planned = item.get("planned_open")
+                entry_seconds = max(0, int((planned-now_local).total_seconds())) if planned else 0
+                st.markdown("**ENTRADA PROGRAMADA**")
+                st.write(f"**Direção:** {item['direction']}")
+                st.write(f"**Horário exato previsto para entrada:** {br_time(planned)}")
+                st.metric("Contagem regressiva para entrada", f"{entry_seconds//60:02d}:{entry_seconds%60:02d}")
+                st.caption("A entrada só será registrada quando chegar esse horário e houver cotação recente. Até lá, é apenas um sinal preparado.")
+
+            if status not in ("EM OPERAÇÃO", "FINALIZADO", "ARMADO"):
+                st.write(f"**Próximo fechamento da vela {item['period']}:** {br_time(candle_close)}")
+                st.metric("Tempo para fechar a vela atual", f"{candle_seconds//60:02d}:{candle_seconds%60:02d}")
+                st.caption("O horário acima é o fechamento do candle em andamento, não uma ordem de entrada.")
+
             if status == "EM OPERAÇÃO":
-                st.write(f"**Entrada:** {br_time(item['entry_time'])} | **Preço:** {item['entry_price']:.8f}")
-                st.write(f"**Vencimento:** {br_time(item['expiry'])}")
-                remain = max(0, int((item["expiry"]-utcnow()).total_seconds()))
-                st.progress(min(1.0, max(0.0, 1-remain/(item["minutes"]*60))))
-                st.write(f"**Tempo restante:** {remain}s")
+                st.write(f"**Entrada registrada:** {br_time(item['entry_time'])} | **Preço:** {item['entry_price']:.8f}")
+                st.write(f"**Horário previsto de encerramento:** {br_time(item['expiry'])}")
+                remain = max(0, int((item['expiry']-utcnow()).total_seconds()))
+                st.progress(min(1.0, max(0.0, 1-remain/(item['minutes']*60))))
+                st.metric("Contagem regressiva para encerrar a operação", f"{remain//60:02d}:{remain%60:02d}")
                 st.write(f"**Variação desde a entrada:** {((live-item['entry_price'])/item['entry_price']*100*(1 if item['direction']=='COMPRA' else -1)):.5f}%")
             if status == "FINALIZADO":
                 st.write(f"**Resultado:** {item['result']} | **Variação:** {item.get('variation',0):.5f}%")
