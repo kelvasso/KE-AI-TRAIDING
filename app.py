@@ -323,22 +323,115 @@ def analyze(df):
     else:
         signal_name = "AGUARDAR"
 
-    total = max(buy, sell)
-    # Score de alinhamento, não probabilidade estatística de acerto.
-    confidence = min(95, int(35 + total*7 + abs(difference)*3)) if signal_name != "AGUARDAR" else min(55, int(30+total*4))
+    # Normalização: o sistema tem no máximo 10 pontos direcionais.
+    # Isto mede alinhamento técnico, não chance de acerto.
+    directional_points = max(buy, sell)
+    alignment = int(round(min(10, directional_points) * 10))
+    if alignment < 40:
+        alignment_label = "Fraco"
+    elif alignment < 60:
+        alignment_label = "Moderado"
+    elif alignment < 75:
+        alignment_label = "Bom"
+    elif alignment < 90:
+        alignment_label = "Forte"
+    else:
+        alignment_label = "Muito forte"
     return {
         "signal": signal_name, "buy": int(buy), "sell": int(sell),
-        "confidence": confidence, "structure": structure,
+        "confidence": alignment, "alignment_label": alignment_label,
+        "structure": structure,
         "pattern": pattern, "pattern_dir": pattern_dir,
         "rsi": round(float(last.rsi), 1), "support": support,
         "resistance": resistance, "price": price,
         "reasons": reasons[-5:], "closed_candle": x.index[-1].to_pydatetime()
     }
 
+# -------------------- Backtest histórico por timeframe --------------------
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_backtest_ohlc(pair, interval):
+    """Busca até 720 candles diretamente no timeframe solicitado."""
+    response = requests.get(
+        f"{BASE_URL}/OHLC",
+        params={"pair": pair, "interval": interval},
+        timeout=20
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("error"):
+        raise RuntimeError(str(payload["error"]))
+    result = payload["result"]
+    key = next(k for k in result if k != "last")
+    df = pd.DataFrame(result[key], columns=[
+        "time", "open", "high", "low", "close", "vwap", "volume", "count"
+    ])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["time"] = pd.to_datetime(pd.to_numeric(df["time"]), unit="s", utc=True)
+    return df.set_index("time")[["open", "high", "low", "close", "volume"]].dropna().tail(720)
+
+
+def run_backtest(pair, minutes):
+    candles = fetch_backtest_ohlc(pair, minutes)
+    # Remove candle final em formação.
+    now_bucket = pd.Timestamp(utcnow()).floor(f"{minutes}min")
+    candles = candles[candles.index < now_bucket]
+    rows = []
+    # A decisão usa somente candles anteriores; entrada é abertura da próxima vela.
+    for i in range(45, len(candles)-1):
+        sample = candles.iloc[:i+1]
+        try:
+            result = analyze(sample)
+        except Exception:
+            continue
+        if result["signal"] not in ("COMPRA", "VENDA"):
+            continue
+        entry = float(candles.iloc[i+1]["open"])
+        exit_price = float(candles.iloc[i+1]["close"])
+        if entry <= 0:
+            continue
+        move = ((exit_price-entry)/entry*100)
+        if result["signal"] == "VENDA":
+            move = -move
+        outcome = "WIN" if move > 0 else ("LOSS" if move < 0 else "EMPATE")
+        rows.append({
+            "Ativo": pair, "Período": f"M{minutes}",
+            "Pontuação": result["confidence"],
+            "Faixa": result["alignment_label"],
+            "Sinal": result["signal"], "Resultado": outcome,
+            "Variação %": round(move, 5),
+            "Horário": candles.index[i+1]
+        })
+    return pd.DataFrame(rows)
+
+
+def summarize_backtest(data):
+    if data.empty:
+        return pd.DataFrame()
+    rows = []
+    for band in ["Fraco", "Moderado", "Bom", "Forte", "Muito forte"]:
+        part = data[data["Faixa"] == band]
+        if part.empty:
+            continue
+        decisive = part[part["Resultado"].isin(["WIN", "LOSS"])]
+        wins = int((decisive["Resultado"] == "WIN").sum())
+        total = len(decisive)
+        rows.append({
+            "Faixa": band,
+            "Operações": len(part),
+            "WIN": wins,
+            "LOSS": int((decisive["Resultado"] == "LOSS").sum()),
+            "Empates": int((part["Resultado"] == "EMPATE").sum()),
+            "Taxa de acerto": f"{(wins/total*100):.1f}%" if total else "--",
+            "Variação média": f"{part['Variação %'].mean():.4f}%"
+        })
+    return pd.DataFrame(rows)
+
+
 # -------------------- Inicialização de estado --------------------
 for key, default in [
     ("monitor", []), ("history", []), ("scan_period", "M1"),
-    ("scan_time", None), ("last_scan_errors", [])
+    ("scan_time", None), ("last_scan_errors", []), ("backtest_results", pd.DataFrame())
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -558,7 +651,7 @@ def live_monitor():
             live = item.get("live_price", a.get("price", 0))
             c1,c2 = st.columns(2)
             c1.metric("Preço atual / referência", f"{live:.8f}" if live else "--")
-            c2.metric("Score de alinhamento", f"{a.get('confidence',0)}/100")
+            c2.metric("Alinhamento técnico", f"{a.get('confidence',0)}/100", a.get("alignment_label", ""))
             c3,c4 = st.columns(2)
             c3.write(f"**Estrutura:** {a.get('structure','--')}")
             c4.write(f"**RSI:** {a.get('rsi','--')}")
@@ -580,9 +673,61 @@ def live_monitor():
 
 live_monitor()
 
+# -------------------- Validação histórica --------------------
+st.divider()
+st.subheader("3. Validação histórica da pontuação")
+st.caption("Teste por candle: sinal no fechamento, entrada na abertura seguinte e saída no fechamento dessa mesma vela. Não inclui payout, spread ou execução OTC.")
+backtest_assets = st.multiselect(
+    "Ativos para testar", list(ATIVOS.keys()), default=["BTC/USD", "ETH/USD", "SOL/USD"]
+)
+if st.button("📊 EXECUTAR BACKTEST M1, M5 E M15"):
+    if not backtest_assets:
+        st.warning("Selecione pelo menos um ativo.")
+    else:
+        all_results = []
+        progress = st.progress(0)
+        status_box = st.empty()
+        tasks = [(asset, mins) for asset in backtest_assets for mins in (1, 5, 15)]
+        for idx, (asset, mins) in enumerate(tasks):
+            status_box.write(f"Testando {asset} em M{mins}...")
+            try:
+                part = run_backtest(ATIVOS[asset], mins)
+                if not part.empty:
+                    all_results.append(part)
+            except Exception as e:
+                st.warning(f"{asset} M{mins}: {str(e)[:160]}")
+            progress.progress((idx+1)/len(tasks))
+        progress.empty()
+        status_box.empty()
+        st.session_state["backtest_results"] = (
+            pd.concat(all_results, ignore_index=True)
+            if all_results else pd.DataFrame()
+        )
+
+bt = st.session_state.get("backtest_results", pd.DataFrame())
+if not bt.empty:
+    st.markdown("**Desempenho por timeframe**")
+    for mins in (1, 5, 15):
+        part = bt[bt["Período"] == f"M{mins}"]
+        if part.empty:
+            st.write(f"M{mins}: nenhum sinal válido encontrado.")
+            continue
+        decisive = part[part["Resultado"].isin(["WIN", "LOSS"])]
+        wins = int((decisive["Resultado"] == "WIN").sum())
+        rate = wins/len(decisive)*100 if len(decisive) else 0
+        st.write(f"**M{mins}:** {len(part)} operações | {rate:.1f}% de acerto em resultados WIN/LOSS")
+        st.dataframe(summarize_backtest(part), use_container_width=True, hide_index=True)
+    st.markdown("**Detalhamento das operações simuladas**")
+    st.dataframe(bt.sort_values("Horário", ascending=False), use_container_width=True, hide_index=True)
+    st.download_button("Baixar resultados CSV", bt.to_csv(index=False).encode("utf-8-sig"), "ke_backtest.csv", "text/csv")
+elif "backtest_results" in st.session_state:
+    st.warning("Nenhum sinal COMPRA/VENDA foi encontrado no histórico disponível. Isso não significa 0% de acerto; significa amostra sem operações.")
+else:
+    st.info("Execute o backtest para medir o desempenho por pontuação e período.")
+
 # -------------------- Histórico --------------------
 st.divider()
-st.subheader("3. Histórico de operações")
+st.subheader("4. Histórico de operações")
 history = st.session_state.history
 if history:
     total = len(history)
@@ -597,6 +742,6 @@ else:
 
 st.divider()
 st.warning("Dados da Kraken spot. Não são cotações OTC e não são necessariamente iguais às da corretora de opções.")
-st.caption("O score é alinhamento técnico, não probabilidade estatística de acerto. Deve ser validado por backtest.")
+st.caption("A pontuação mede alinhamento técnico, não probabilidade de acerto. O backtest usa candles históricos da Kraken e não garante desempenho futuro.")
 st.caption("Resultados são simulações por variação de preço; não incluem payout, spread, slippage ou latência da corretora. O app não envia ordens.")
 st.caption("Conforme o e-book Professor Trader: identificar a estrutura primeiro, combinar padrões com a direção do mercado, esperar confirmação e registrar resultados. Padrões não garantem sucesso.")
